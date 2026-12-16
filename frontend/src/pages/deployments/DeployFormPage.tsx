@@ -47,9 +47,8 @@ import {
 } from "@/lib/applicationVersion";
 
 /**
- * Static shape of the form. The version field's message depends on the
- * selected driver version, so the schema is built per submit by
- * {@link buildDeployFormSchema}.
+ * Schema of the form. It is built per submit, because the version field's
+ * message quotes the selected driver version's range.
  */
 function buildDeployFormSchema(supportedVersions: string | null | undefined) {
   return z.object({

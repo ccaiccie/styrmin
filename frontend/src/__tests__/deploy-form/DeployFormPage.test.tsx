@@ -797,6 +797,7 @@ describe("DeployFormPage application version validation (#329)", () => {
           sourceCommitSha: null,
           parameters: [],
           componentConfigs: [],
+          services: [],
         },
       ],
     },
