@@ -1,5 +1,6 @@
 """Server management commands for Styrmin CLI."""
 
+import asyncio
 from pathlib import Path
 from typing import Optional
 
@@ -8,6 +9,8 @@ from cyclopts import App
 from rich.console import Console
 
 from styrmin_backend import config
+from styrmin_backend.db.migrate import DatabaseMigrationError, migrate_database
+from styrmin_backend.server.logging import configure_logging
 
 server_app = App(name="server", help="Server management commands.")
 console = Console()
@@ -40,6 +43,17 @@ def start(
 
     if reload:
         console.print("[yellow]Auto-reload enabled (development mode)[/yellow]")
+
+    # Before uvicorn starts its processes, so that a failed revision stops the command
+    # instead of making uvicorn restart its processes without end (spec 034, research R1).
+    configure_logging(config.SETTINGS.log_level)
+    try:
+        asyncio.run(
+            migrate_database(apply=config.SETTINGS.database.db_migrate_on_start)
+        )
+    except DatabaseMigrationError as exc:
+        console.print(str(exc), style="bold red", markup=False, soft_wrap=True)
+        raise SystemExit(1) from exc
 
     uvicorn.run(
         "styrmin_backend.server.app:app",

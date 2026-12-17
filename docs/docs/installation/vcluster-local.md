@@ -339,6 +339,11 @@ agent with the FluxCD controllers, Prefect, PostgreSQL and Velero. The
 server and the agent run the image
 `registry.opsmill.io/opsmill/styrmin:$STYRMIN_VERSION`.
 
+On an existing install, `helm upgrade --install` upgrades Styrmin. Before you
+upgrade to a later release, read [Upgrade Styrmin](./upgrade.md): it
+explains what the server does with the database when it starts, and the
+`--timeout` to give Helm.
+
 Check that the server is running:
 
 ```shell

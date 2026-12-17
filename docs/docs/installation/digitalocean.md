@@ -223,6 +223,11 @@ default, so the cluster pulls the server and agent images of the same
 release from the public registry. You do not need an `image.repository`
 override or an `imagePullSecret`.
 
+On an existing install, `helm upgrade --install` upgrades Styrmin. Before you
+upgrade to a later release, read [Upgrade Styrmin](./upgrade.md): it
+explains what the server does with the database when it starts, and the
+`--timeout` to give Helm.
+
 ### 7. Access the Styrmin API
 
 When Helm finishes, the GraphQL API is available through the front load

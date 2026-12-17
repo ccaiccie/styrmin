@@ -12,7 +12,7 @@ from styrmin_backend.server import app as server_app
 
 STEPS = (
     "wait_for_database",
-    "init_db",
+    "migrate_database",
     "bootstrap_default_admin_from_settings",
     "ensure_install_id",
     "initialize_utilities",
@@ -25,7 +25,7 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     recorded: list[str] = []
 
     def record(name: str) -> AsyncMock:
-        return AsyncMock(side_effect=lambda *_args: recorded.append(name))
+        return AsyncMock(side_effect=lambda *_args, **_kwargs: recorded.append(name))
 
     config = MagicMock()
     config.SETTINGS.log_level = "INFO"
@@ -36,6 +36,7 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     monkeypatch.setattr(server_app, "config", config)
     monkeypatch.setattr(server_app, "logger", logger)
+    monkeypatch.setattr(server_app, "configure_logging", MagicMock())
     monkeypatch.setattr(server_app, "get_manager", lambda: manager)
     for step in STEPS:
         monkeypatch.setattr(server_app, step, record(step))
@@ -50,10 +51,22 @@ async def test_telemetry_line_comes_before_the_database_wait_and_the_id_after_th
     assert calls == [
         "info: Telemetry is off (STYRMIN_TELEMETRY_ENABLED=false).",
         "wait_for_database",
-        "init_db",
+        "migrate_database",
         "bootstrap_default_admin_from_settings",
         "ensure_install_id",
         "prefect_manager.initialize",
         "initialize_utilities",
         "initialize_internal_drivers",
     ]
+
+
+@pytest.mark.usefixtures("calls")
+@pytest.mark.parametrize("migrate_on_start", [True, False])
+async def test_migrate_database_applies_revisions_as_the_setting_says(
+    migrate_on_start: bool,
+) -> None:
+    server_app.config.SETTINGS.database.db_migrate_on_start = migrate_on_start
+
+    await server_app.app_initialization(FastAPI())
+
+    server_app.migrate_database.assert_awaited_once_with(apply=migrate_on_start)

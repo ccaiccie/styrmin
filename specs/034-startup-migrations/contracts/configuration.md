@@ -40,7 +40,8 @@ startupProbe:
 
 | Rendered on | The `styrmin-server` container of `templates/styrmin-server/deployment.yaml`, next to `livenessProbe` and `readinessProbe` |
 | --- | --- |
-| When the value is empty (`startupProbe: {}` or `null`) | No startup probe is rendered |
+| When the value is `null` (`startupProbe: null` in a values file, or `--set startupProbe=null`) | No startup probe is rendered |
+| When the value is `{}` | The default probe is still rendered: Helm merges an empty map with the chart's default map (checked with `helm template` v4.3.0 on 2026-12-16) |
 | Custom values | Rendered as given (`toYaml`) |
 
 `livenessProbe` and `readinessProbe` keep their values.

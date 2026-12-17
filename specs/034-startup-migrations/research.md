@@ -166,7 +166,7 @@ It gives the start 600 seconds. The liveness and readiness probes do not change.
 
 **Decision**: `backend/tests/unit/db/test_migrations_match_models.py`, on PostgreSQL (the `postgres_url` fixture of `backend/tests/conftest.py`, testcontainers) and SQLite. It applies every revision to an empty database, runs `alembic.autogenerate.compare_metadata()` with `compare_type=True` and `compare_server_default=True` (the options of `env.py`), and asserts an empty list. A second test adds a column to a copy of the metadata and asserts that the comparison reports it, so the first test cannot pass by comparing nothing.
 
-**Evidence**: Run on 2026-12-16: 0 differences on SQLite and 0 on PostgreSQL 16 (`compare_schema.py`). SQLAlchemy warns that it cannot sort the `applicationinstance` and `deployment` tables, which reference each other, so the comparison skips the foreign keys between those two tables. The test records this limit in a comment.
+**Evidence**: Run on 2026-12-16: 0 differences on SQLite and 0 on PostgreSQL 16 (`compare_schema.py`). SQLAlchemy warns that it cannot sort the `applicationinstance` and `deployment` tables, which reference each other. The warning is only about the order of the tables: the comparison still reports a missing foreign key between them, on both databases (corrected during the implementation on 2026-12-16; `test_migrations_match_models.py` has a test that proves it). An earlier version of this paragraph said the comparison skipped those foreign keys; that was wrong.
 
 **Consequence**: no difference to fix, so no model or revision changes, and the change adds no revision, as the PRD expects.
 

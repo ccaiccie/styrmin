@@ -42,7 +42,7 @@ Expected log: "no recorded revision, empty database", one line per applied revis
 1. Reset the database. In a separate worktree at `v0.2.6` (`git worktree add ../styrmin-v026 v0.2.6`), start the v0.2.6 server on the same database. It builds the schema with `create_all`. Stop it. `uv run styrmin db status` (new code) shows no revision.
 2. In the feature worktree, add PR #631's revision and model change locally only, not committed: `gh pr diff 631` for the files under `backend/styrmin_backend/db/`.
 3. `uv run styrmin server start --port 8001`.
-4. Expected log: "v0.1.48 index found, recording 859c9d31dc11 (v0.2.6)", then "Running upgrade 859c9d31dc11 -> a2a102e37495", then "database at a2a102e37495". `styrmin db status` shows `a2a102e37495`. The column `backup.description` exists (`\d backup` in `psql`). The backup list query of the GraphQL API answers without error.
+4. Expected log: "v0.1.48 index found, recording 859c9d31dc11 (v0.2.6)", then "Applied database revision a2a102e37495", then "The database is at revision a2a102e37495" (wording corrected after the run of 2026-12-16; the server logs its own lines, not Alembic's "Running upgrade"). `styrmin db status` shows `a2a102e37495`. The column `backup.description` exists (`\d backup` in `psql`). The backup list query of the GraphQL API answers without error.
 5. Remove the local PR #631 files.
 
 ## 4. Database created before v0.1.48 (FR-003, SC-005)
