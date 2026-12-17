@@ -429,13 +429,13 @@ description: "Tasks for spec 034: the server applies pending database migrations
 ### Reviews and pull request preparation (user's global rules)
 
 - [X] T060 Start a subagent that did not write the change. It runs the `code-review` skill on the whole change at level `high`, and checks that it reviewed this checkout. Fix CRITICAL findings, fix or justify IMPORTANT ones, list MINOR ones, and record each in `specs/034-startup-migrations/local-validation.md` (section "Code review"). Then run T054 again. Done on 2026-12-17: 0 CRITICAL, 12 IMPORTANT, 16 MINOR; 11 IMPORTANT fixed, 1 kept (Fatih Acar's review, in the PR description); local-validation.md, "Code review fixes".
-- [ ] T061 Start another subagent that did not write the change. It runs the `security-review` skill on the branch's commits, after checking that `origin/HEAD` points at `develop`. Fix High, fix or justify Medium, list Low, and record each in `specs/034-startup-migrations/local-validation.md` (section "Security review"). Then run T054 again.
-- [ ] T062 Draft the commit message(s) and the pull request description with the `writing-pr-desc` skill, in the /no-fluff style:
+- [X] T061 Start another subagent that did not write the change. It runs the `security-review` skill on the branch's commits, after checking that `origin/HEAD` points at `develop`. Fix High, fix or justify Medium, list Low, and record each in `specs/034-startup-migrations/local-validation.md` (section "Security review"). Then run T054 again. Done on 2026-12-17 on `653c41fe...bc2645d5`: 0 High, 0 Medium, 0 Low.
+- [X] T062 Draft the commit message(s) and the pull request description with the `writing-pr-desc` skill, in the /no-fluff style:
   - a summary of at most 3 lines;
   - how it was tested, from `local-validation.md`;
   - what is not done: the upgrade E2E runs locally only, and the questions for Fatih Acar from `spec.md`;
   - the "Code review" and "Security review" sections.
-  Check the description with `~/.agents/skills/no-fluff/scripts/check.sh`. Show the user the messages, the file list and the sections, and wait for the explicit approval before any commit, push or pull request.
+  Check the description with `~/.agents/skills/no-fluff/scripts/check.sh`. Show the user the messages, the file list and the sections, and wait for the explicit approval before any commit, push or pull request. Done on 2026-12-17: the PR description was drafted, checked with check.sh and shown to the user; nothing is pushed.
 
 ---
 
