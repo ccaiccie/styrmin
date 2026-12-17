@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,10 +15,16 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture(autouse=True)
-def remove_sinks() -> Iterator[None]:
-    """Remove the stderr sink that ``configure_logging()`` adds, so it outlives no test."""
+def restore_loguru() -> Iterator[None]:
+    """Give loguru back the state it has at import: one stderr sink, and no patcher at work.
+
+    ``configure_logging()`` replaces every sink and installs the redaction patcher. Loguru has
+    no public way to read the sinks and the patcher, so their state before the test cannot be
+    saved; and ``configure(patcher=None)`` keeps the patcher, so a patcher that changes nothing
+    replaces it.
+    """
     yield
-    logger.remove()
+    logger.configure(handlers=[{"sink": sys.stderr}], patcher=lambda _record: None)
 
 
 def test_configure_logging_twice_adds_one_sink(

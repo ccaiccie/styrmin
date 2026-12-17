@@ -95,6 +95,9 @@ class DatabaseTooOldError(DatabaseMigrationError):
 
 
 class RevisionFailedError(DatabaseMigrationError):
+    #: The start of the message.
+    failed = "Revision {revision} failed"
+
     def __init__(
         self, revision: str, cause: BaseException, recorded_before: tuple[str, ...]
     ) -> None:
@@ -105,9 +108,18 @@ class RevisionFailedError(DatabaseMigrationError):
             else "with no recorded revision"
         )
         super().__init__(
-            f"Revision {revision} failed: {type(cause).__name__}: {cause}; "
-            f"the database was left {left}."
+            f"{self.failed.format(revision=revision)}: {type(cause).__name__}: {cause}; "
+            f"the database was left {left}. Fix the cause of the error, then restart the "
+            "server or run `styrmin db migrate`, or go back to the previous release with "
+            "`helm rollback`. During a `helm upgrade`, the pod of the previous release keeps "
+            "serving requests."
         )
+
+
+class StampFailedError(RevisionFailedError):
+    """Recording ``V0_2_6_REVISION`` failed, for example for a user that cannot create a table."""
+
+    failed = "Recording revision {revision} (v0.2.6) failed"
 
 
 class DatabaseBehindError(DatabaseMigrationError):
@@ -135,7 +147,11 @@ async def migrate_database(
     uses its own engine, never the application's cached one, so ``styrmin server start`` can
     run it in ``asyncio.run()`` before uvicorn starts its own event loop in the same process.
     """
-    engine = create_async_engine(get_database_url(), poolclass=NullPool)
+    # Without hide_parameters, the message of a failed statement lists its parameters, which a
+    # data revision can take from a secret column.
+    engine = create_async_engine(
+        get_database_url(), poolclass=NullPool, hide_parameters=True
+    )
     if engine.dialect.name == "sqlite":
         _use_transactional_ddl(engine)
     try:
@@ -192,13 +208,7 @@ def _migrate(
                 ", ".join(sorted(script.get_heads())),
             )
         if state == DatabaseState.V0_2_6:
-            logger.info(
-                "The database has no recorded revision and has the index {} of v0.1.48: "
-                "recording revision {} (v0.2.6)",
-                V0_1_48_INDEX.name,
-                V0_2_6_REVISION,
-            )
-            command.stamp(alembic_config, V0_2_6_REVISION)
+            _record_v0_2_6(alembic_config)
             stamped = V0_2_6_REVISION
         path = _upgrade_path(script, _recorded(connection))
         applied = _upgrade(alembic_config, path, recorded_before)
@@ -209,6 +219,20 @@ def _migrate(
         stamped=stamped,
         recorded_after=_recorded(connection),
     )
+
+
+def _record_v0_2_6(alembic_config: Config) -> None:
+    """Record ``V0_2_6_REVISION`` on a database that ``create_all`` built, which has no recorded revision."""
+    logger.info(
+        "The database has no recorded revision and has the index {} of v0.1.48: "
+        "recording revision {} (v0.2.6)",
+        V0_1_48_INDEX.name,
+        V0_2_6_REVISION,
+    )
+    try:
+        command.stamp(alembic_config, V0_2_6_REVISION)
+    except Exception as error:
+        raise StampFailedError(V0_2_6_REVISION, error, ()) from error
 
 
 def _take_migration_lock(connection: Connection) -> None:
@@ -241,8 +265,11 @@ def _read_state(
     if unknown := [revision for revision in recorded if revision not in known]:
         logger.warning(
             "The database is at revision {}, unknown to this version of Styrmin; "
-            "a rollback of one release is supported; nothing applied",
+            "a rollback of one release is supported; nothing applied. To bring the schema "
+            "back to this version, run `styrmin db downgrade {}` with the image of the "
+            "newer release",
             ", ".join(unknown),
+            ", ".join(sorted(script.get_heads())),
         )
         return DatabaseState.UNKNOWN_REVISION
     if set(recorded) == set(script.get_heads()):

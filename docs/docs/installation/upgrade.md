@@ -9,7 +9,8 @@ description: Upgrade a Styrmin install with helm upgrade. The server applies the
 
 To upgrade Styrmin, run `helm upgrade` with the chart of the new release.
 When the new server starts, it applies the database changes of the release
-before it serves requests. You run no other command.
+before it serves requests. On an install created on v0.1.48 or later, you
+run no other command.
 
 A database that was created before v0.1.48 and has no recorded revision
 needs a manual step first: see
@@ -100,7 +101,20 @@ the same.
 When a revision fails, the server exits with a non-zero code (1 with the
 chart's default command), and the log names the revision and the error.
 The database stays at the revision it had before this start. Kubernetes
-then restarts the server container, which tries again.
+then restarts the server container, which tries again. When the server
+cannot record revision `859c9d31dc11` on a database that a server of
+v0.1.48 to v0.2.6 built, for example because its database user cannot
+create a table, the message starts with
+`Recording revision 859c9d31dc11 (v0.2.6) failed`.
+
+The message ends with what to do next:
+
+- Fix the cause of the error, for example a lock that another transaction
+  holds, or a database user that cannot create tables. The next restart of
+  the server container then applies the revisions. To apply them without
+  waiting for it, run `styrmin db migrate`, as in
+  [Turn the automatic migration off](#turn-the-automatic-migration-off).
+- Or go back to the previous release with `helm rollback`.
 
 The chart keeps the default rolling update of the server Deployment. With
 one replica, the pod of the previous release keeps serving requests until
@@ -173,26 +187,82 @@ message tells you to run `styrmin db migrate`, except for a database created
 before v0.1.48, which the last section of this page covers.
 
 `styrmin db migrate` applies the pending revisions whatever the setting says,
-and handles every database state the way the server start does. Run it with
-the image of the release you upgrade to, with the same `STYRMIN_DB_*`
-settings as the server. The chart does not run this command for you.
+and handles every database state the way the server start does. The chart
+does not run this command for you. Upgrade in this order:
+
+1. Run `styrmin db migrate` with the image of the release you upgrade to,
+   and with a database user that can create and alter tables. The pods of
+   the current release keep serving requests, because each revision keeps
+   the code of the previous release working (see
+   [Roll back with `helm rollback`](#roll-back-with-helm-rollback)).
+2. Run `helm upgrade`, as in [Run the upgrade](#run-the-upgrade). The new
+   server finds the database at the latest revision and starts.
+
+To run step 1 in the cluster, start a pod that runs the command once, with
+the image of the new release. It reads the database host, port and name
+from the chart's ConfigMap, `styrmin-config` for a release named `styrmin`,
+and the database user from a Secret that you create. `$DB_ADMIN_USER` and
+`$DB_ADMIN_PASSWORD` are the user that can create and alter tables:
+
+```shell
+kubectl create secret generic styrmin-db-migrate -n styrmin \
+  --from-literal=username="$DB_ADMIN_USER" \
+  --from-literal=password="$DB_ADMIN_PASSWORD"
+
+kubectl run styrmin-db-migrate -n styrmin --rm -i --restart=Never \
+  --image="registry.opsmill.io/opsmill/styrmin:$STYRMIN_VERSION" \
+  --overrides='{
+    "spec": {
+      "containers": [{
+        "name": "styrmin-db-migrate",
+        "image": "registry.opsmill.io/opsmill/styrmin:'"$STYRMIN_VERSION"'",
+        "command": ["styrmin", "db", "migrate"],
+        "envFrom": [{"configMapRef": {"name": "styrmin-config"}}],
+        "env": [
+          {"name": "STYRMIN_DB_USERNAME", "valueFrom": {"secretKeyRef": {"name": "styrmin-db-migrate", "key": "username"}}},
+          {"name": "STYRMIN_DB_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "styrmin-db-migrate", "key": "password"}}}
+        ]
+      }]
+    }
+  }'
+
+kubectl delete secret styrmin-db-migrate -n styrmin
+```
+
+The pod prints `All migrations applied successfully. The database is at
+revision <revision>.`, and `--rm` deletes it when the command ends.
 
 ### Roll back with `helm rollback`
 
 `helm rollback` to v0.2.6, from the first release that applies the
 revisions at start, needs no database step. The v0.2.6 server does not read
 the recorded revision. It creates only the tables that are missing, then
-serves on the newer schema. This works because a Styrmin revision only adds
-tables, columns, indexes or constraints, and drops or renames one only a
-release after the code stopped using it. A later `helm upgrade` finds the
-database at the latest revision and applies nothing.
+serves on the newer schema. A later `helm upgrade` finds the database at the
+latest revision and applies nothing.
+
+This works because each Styrmin revision keeps the code of the previous
+release working:
+
+- A revision only adds tables, columns, indexes or constraints. It drops or
+  renames one only a release after the code stopped using it.
+- A new column that cannot be empty has a default value in the database.
+  The code of the previous release does not set the column, and without a
+  default, PostgreSQL refuses the rows that this code adds.
 
 Between two releases that both apply the revisions at start, the older
 server finds a recorded revision that it does not know. It applies nothing,
 logs a warning that names the revision, and starts. A rollback of one
 release is supported. To go back more than one release, the revisions must
 be undone by hand with `styrmin db downgrade`, run with the image of the
-newer release.
+newer release. The warning names the revision to give it: the latest
+revision of the release you went back to.
+
+When you upgrade across several releases at once, the server applies the
+revisions of all of them at one start, in one transaction. A revision
+therefore does not use a value that another revision adds to a PostgreSQL
+enum type: PostgreSQL refuses such a value until the transaction that added
+it ends. A `helm rollback` after such an upgrade goes back more than one
+release, so undo the revisions first, as described above.
 
 ### Database created before v0.1.48
 
@@ -216,7 +286,9 @@ You have two ways forward:
   carried over.
 - Bring the schema to revision `859c9d31dc11` by hand. This is the schema
   that Styrmin v0.2.6 builds on an empty database. Add the columns, indexes
-  and constraints that your database lacks, then record the revision:
+  and constraints that your database lacks (see
+  [Find what your schema lacks](#find-what-your-schema-lacks)), then record
+  the revision:
 
   ```shell
   styrmin db stamp 859c9d31dc11
@@ -226,6 +298,42 @@ You have two ways forward:
   same `STYRMIN_DB_*` settings as the server. `styrmin db stamp` records the
   revision and does not change the schema. At its next start, the server
   applies the revisions after `859c9d31dc11`.
+
+#### Find what your schema lacks
+
+Compare your schema with the one that v0.2.6 builds on an empty database:
+
+1. Create an empty database on the same PostgreSQL server, for example
+   `styrmin_reference`.
+2. Run `styrmin db migrate` against it with the image of v0.2.6. To run it
+   in the cluster, use the pod of
+   [Turn the automatic migration off](#turn-the-automatic-migration-off)
+   with `STYRMIN_VERSION=0.2.6`, and add
+   `{"name": "STYRMIN_DB_NAME", "value": "styrmin_reference"}` to its `env`
+   list. The database is then at revision `859c9d31dc11`.
+3. Dump both schemas and compare them. The database of the chart is named
+   `styrmin`:
+
+   ```shell
+   pg_dump --schema-only -h <host> -U <user> styrmin_reference > reference.sql
+   pg_dump --schema-only -h <host> -U <user> styrmin > current.sql
+   diff reference.sql current.sql
+   ```
+
+The lines that start with `<` are in the reference schema only. Some
+differences need no change, because every database that a server of
+v0.1.48 to v0.2.6 built has them too, and the server records
+`859c9d31dc11` on such a database as it is:
+
+- the order of the columns of a table;
+- `DEFAULT CURRENT_TIMESTAMP` in the reference where your schema has
+  `DEFAULT now()`;
+- the order of the values of an enum type, when both have the same values;
+- the names of foreign keys;
+- the table `alembic_version`, which `styrmin db stamp` creates;
+- the `\restrict` and `\unrestrict` lines, which differ in every dump.
+
+Drop the database `styrmin_reference` when you are done.
 
 ### Related pages
 

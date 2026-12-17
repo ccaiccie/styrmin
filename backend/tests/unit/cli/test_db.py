@@ -118,6 +118,7 @@ def test_db_migrate_changes_nothing_on_a_database_at_an_unknown_revision(
     assert len(warnings) == 1, migrate.stderr
     assert UNKNOWN_REVISION in warnings[0]
     assert "a rollback of one release is supported" in warnings[0]
+    assert f"run `styrmin db downgrade {head()}`" in warnings[0]
     assert "All migrations applied successfully" not in migrate.stdout
     assert f"Nothing applied. The database is at revision {UNKNOWN_REVISION}." in (
         migrate.stdout

@@ -23,7 +23,7 @@ from styrmin_backend.services.ingress_controller.driver import (
     initialize_internal_drivers,
 )
 from styrmin_backend.services.telemetry.install import ensure_install_id
-from styrmin_backend.services.telemetry.state import startup_message
+from styrmin_backend.services.telemetry.state import log_startup_message
 from styrmin_backend.services.utilities.utilities import initialize_utilities
 from styrmin_backend.workflows.dependency import get_manager
 
@@ -45,8 +45,9 @@ async def app_initialization(_: FastAPI) -> None:
 
     configure_logging(config.SETTINGS.log_level)
 
-    # Logged before the database wait, so it appears even when the database is down (FR-010).
-    logger.info(startup_message(config.SETTINGS.telemetry))
+    # Before the database wait, so that the line appears even when the database is down (FR-010).
+    # A no-op when `styrmin server start` logged it in this process.
+    log_startup_message(config.SETTINGS.telemetry)
 
     await wait_for_database()
     try:

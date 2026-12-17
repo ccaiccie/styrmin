@@ -61,7 +61,11 @@ uses the application's cached engine, so `styrmin server start`, which runs it i
 leaves no connection of a closed event loop to uvicorn. The logging set-up moved into one
 idempotent function, `configure_logging()` in
 [logging.py](../../backend/styrmin_backend/server/logging.py), because the command and the
-application start now both configure logging in the same process.
+application start now both configure logging in the same process. For the same reason, the
+telemetry line of spec 020 is logged once per process by `log_startup_message()`: `styrmin server
+start` logs it before its database step, which waits for the database, so the line appears when
+the database is down; the application start that uvicorn then runs in the same process does not
+log it again.
 
 ### 2. Alembic runs on the caller's connection
 
@@ -131,7 +135,8 @@ both revisions exist, that `9548830f81cd` is an ancestor of `859c9d31dc11`, and 
 declares the index.
 
 With a recorded revision, a revision that no script has is "unknown": the function applies nothing,
-logs a warning that a rollback of one release is supported, and returns. Otherwise the function
+logs a warning that a rollback of one release is supported and that names the head of the code as
+the target of `styrmin db downgrade`, and returns. Otherwise the function
 applies the pending revisions with `upgrade heads`.
 
 ### 6. A setting turns the migration at start off
@@ -152,12 +157,16 @@ which does not run the server start, so the key has no effect there.
 ### 7. Typed errors, and no secret in the log
 
 `DatabaseTooOldError`, `RevisionFailedError` and `DatabaseBehindError` are subclasses of
-`DatabaseMigrationError` (Constitution §IV). They never reach GraphQL, so they are not
-`ServiceError` subclasses. Each message is complete on its own. The application start logs the
+`DatabaseMigrationError` (Constitution §IV). A failure to record `859c9d31dc11` raises
+`StampFailedError`, a subclass of `RevisionFailedError`. They never reach GraphQL, so they are not
+`ServiceError` subclasses. Each message is complete on its own, and the message of a failed revision
+ends with what to do next. The application start logs the
 error and raises it again, so uvicorn exits with code 3; the three commands print it and exit with
 code 1. Log lines name revisions and never format the engine URL, which holds the password; the
 loguru redaction patcher redacts only `extra` fields, so a test checks the captured log of a failed
-start (research R7).
+start (research R7). The function's engine has `hide_parameters=True`, so the message of a failed
+statement does not list the parameters that a data revision binds, such as a value read from a
+secret column.
 
 ### 8. The chart gives the server start 600 seconds with a startup probe
 
@@ -205,11 +214,11 @@ whose schema someone brought to a revision by hand (research R8).
 - A database created on v0.1.48 or v0.1.49 is recorded at `859c9d31dc11`, although three revisions
   of v0.1.50 that change data only never ran on it (deduced, not checked). This was already the case
   before.
+- `helm rollback` from the first release with this change to v0.2.6 passed in step 11.5 of the
+  [local validation](../../specs/034-startup-migrations/local-validation.md): the v0.2.6 server
+  became ready with 0 restarts on the newer schema, the recorded revision and the schema stayed the
+  same, and a later `helm upgrade` applied nothing.
 - Not verified:
-  - `helm rollback` from the first release with this change to v0.2.6. The v0.2.6 server reads no
-    recorded revision and runs `create_all()`, which adds only missing tables, so it is expected to
-    serve on the newer schema (spec, edge cases). Step 11 of the
-    [quickstart](../../specs/034-startup-migrations/quickstart.md) runs it; it has not run yet.
   - A migration that itself takes minutes. The E2E test delays the start by 180 seconds before
     `styrmin server start`. In its passing run, recording `859c9d31dc11` took 56 milliseconds by
     the log timestamps, and no revision followed it.

@@ -1047,3 +1047,164 @@ Differences from the quickstart's commands:
 - the logs are in `<scratchpad>/e2e/`, not in `/tmp`.
 
 Result: PASS.
+
+## Code review fixes
+
+Fixes for the findings of the code review of `44ed82d8`, on the uncommitted working tree over `44ed82d8`, on 2026-12-17. Times are UTC; the logs of Styrmin and of the vCluster CLI print local time, UTC+1. `<scratchpad>` is the session scratchpad directory. The 10 test files of the change, called "the new test files" below:
+
+- `backend/tests/unit/cli/test_config.py`, `backend/tests/unit/cli/test_db.py`, `backend/tests/unit/cli/test_server.py`;
+- `backend/tests/unit/db/test_migrate_database.py`, `test_migration_states.py`, `test_migrations_match_models.py`, `test_v0_2_6_baseline.py`;
+- `backend/tests/unit/server/test_configure_logging.py`, `backend/tests/unit/services/telemetry/test_server_startup.py`, `backend/tests/unit/test_helm_startup_migrations.py`.
+
+Before any change, `uv run pytest -p no:cacheprovider --durations=40 -q <the new test files>` ran from 07:03:01Z to 07:04:36Z: `143 passed in 91.40s (0:01:31)`. The slowest test was `test_migrate_database_stops_a_revision_that_waits_for_a_table_lock[postgresql]`, 10.82 s.
+
+The red runs below ran the new tests against the code before the fix:
+
+- Run A, 07:10:08Z to 07:10:23Z: the new and changed tests of `test_migrate_database.py`, `test_server_startup.py`, `test_server.py` and `test_db.py`, with `StampFailedError` imported as `DatabaseMigrationError` for this run only, because the class did not exist yet. Result: `17 failed, 19 errors`. The 19 errors are the tests that patch `log_startup_message`, which did not exist yet.
+- Run B, 07:10:34Z to 07:10:41Z: the same `test_server.py` tests with that patch made with `create=True`, for this run only. Result: `3 failed`.
+
+### 1. Secret in the error of a failed statement
+
+- Change: `migrate_database()` creates its engine with `hide_parameters=True` (`backend/styrmin_backend/db/migrate.py`).
+- Test: `backend/tests/unit/db/test_migrate_database.py::test_migrate_database_hides_the_parameters_of_a_failed_statement[postgresql]` and `[sqlite]`. A copy of the script directory gets a data revision that reads `backupstoragelocation.secret_access_key` from a row the test adds, and binds it in an `UPDATE` that fails on a column that does not exist. The test checks that the value is neither in the error, its cause and their tracebacks (`traceback.format_exception`, what uvicorn logs when the application start fails), nor in the captured log.
+- Red: in run A, both variants failed. A first version of the test wrote the value into the revision's source, which a traceback prints; the test now reads it from the database. Against `migrate.py` without `hide_parameters=True`, at 07:14:15Z, both variants of this version failed: `'secret-access-key-...he-storage-location' is contained here`.
+- Not covered: the error text of the driver and of the database can still quote a value. Checked on PostgreSQL 16.16 with `hide_parameters=True`: asyncpg raised `invalid input for query argument $1: 'MARKER-VALUE'`, and PostgreSQL `invalid input syntax for type integer: "MARKER-VALUE"`. The migrations guide says so. The engine of `migrations/env.py`, which `styrmin db downgrade`, `status` and `stamp` use, is unchanged.
+
+### 2. A failure to record `859c9d31dc11`
+
+- Change: `_record_v0_2_6()` turns an exception of `command.stamp()` into `StampFailedError`, a subclass of `RevisionFailedError` whose message starts with `Recording revision 859c9d31dc11 (v0.2.6) failed`. The transaction rolls back as for a failed revision.
+- Test: `test_migrate_database.py::test_migrate_database_rolls_back_when_recording_v0_2_6_fails[postgresql]`, with a new role that has no CREATE privilege on the schema `public`, and `[sqlite]`, with the file opened with `mode=ro`. It checks the class, the revision, the start and the end of the message, and that the schema is unchanged.
+- Red, run A: the raw `asyncpg.exceptions.InsufficientPrivilegeError: permission denied for schema public` and `sqlite3.OperationalError: attempt to write a readonly database`.
+- By hand, 07:24:40Z: `styrmin server start` on a v0.2.6 SQLite database opened read-only. Exit code 1, 13 lines of output, no `Traceback`. The message starts with `Recording revision 859c9d31dc11 (v0.2.6) failed: OperationalError: (sqlite3.OperationalError) attempt to write a readonly database` and ends with ``the database was left with no recorded revision. Fix the cause of the error, then restart the server or run `styrmin db migrate`, or go back to the previous release with `helm rollback`. During a `helm upgrade`, the pod of the previous release keeps serving requests.``
+
+### 3. Telemetry line before the database wait
+
+- Change: `log_startup_message()` in `backend/styrmin_backend/services/telemetry/state.py` logs the line once per process. `styrmin server start` calls it after `configure_logging()` and before `migrate_database()`, which waits for the database. The application start calls it before `wait_for_database()`, as before; in a process where `styrmin server start` logged it, the call logs nothing. The comment in `server/app.py` says so.
+- Tests:
+  - `test_server_startup.py::test_telemetry_line_comes_before_the_database_wait_and_the_id_after_the_schema` (adjusted) and `::test_app_start_does_not_log_the_telemetry_line_that_its_process_logged` (new);
+  - `test_server.py::test_server_start_logs_the_telemetry_line_then_migrates_before_uvicorn_starts` (renamed from `test_server_start_migrates_the_database_before_uvicorn_starts`; the order is now logging, telemetry line, migration, uvicorn);
+  - `test_server.py::test_server_start_exits_when_a_revision_fails[uvicorn_one_process]` and `[styrmin_server_start_two_workers]`: one telemetry line in the output, before the error;
+  - `test_server.py::test_server_start_migrates_then_serves_requests_in_one_process`: one telemetry line in the log of a server that served requests.
+- Red, run B: `test_server_start_logs_the_telemetry_line_then_migrates_before_uvicorn_starts` failed: no telemetry event before the migration. The two `test_server_start_exits_when_a_revision_fails` variants failed first on the message of finding 7.
+- By hand, `styrmin server start` with the database down (`STYRMIN_DB_URL` pointing at port 1 of 127.0.0.1):
+  - before the fix, 07:10:50Z to 07:11:00Z: no `Telemetry is` line;
+  - after the fix, 07:25:07Z to 07:25:17Z: one line, logged at 07:25:08.086Z, before `Database not ready (attempt 1/10)` at 07:25:08.101Z.
+  - Both runs end with `ConnectionError: Database not available after 10 retries` and its traceback (145 lines of output after the fix). This was not a finding and is not changed.
+- By hand, `styrmin server start --workers 2`, 07:24:16Z to 07:24:30Z, with Prefect unreachable on purpose, stopped after 12 seconds: 5 `Telemetry is off` lines. The command logged one, then each of the 2 worker processes logged one, and each worker that uvicorn started again after it failed on Prefect logged one.
+- E2E: `test_server_sends_daily_report`, which requires exactly one telemetry line in the server log, passed (below).
+
+### 4. Time of the unit tests
+
+- `test_migrate_database_stops_a_revision_that_waits_for_a_table_lock` sets `MIGRATION_LOCK_TIMEOUT` to `500ms` with `monkeypatch`, as the test with three processes does; the function reads it at call time. 10.82 s before, 1.58 s after.
+- `prefect_api_url` in `test_server.py` is module-scoped: the two tests that start a server share one Prefect test server. Before, its set-up took 5.96 s and 4.33 s; after, 5.44 s once.
+- Kept: the 2-second sleep of `SLOW_REVISION_SOURCE`. It holds the migration lock while the two other processes of `test_migrate_database_applies_a_revision_once_when_three_processes_start_together` find it taken.
+- The new test files, after all fixes: `uv run pytest -p no:cacheprovider --durations=25 -q -rf <the new test files>`, 07:28:48Z to 07:30:12Z, exit code 0: `148 passed in 79.98s (0:01:19)`, against `143 passed in 91.40s` before. The 5 added tests are the two variants of finding 1, the two of finding 2, and `test_app_start_does_not_log_the_telemetry_line_that_its_process_logged`.
+
+### 5. Rules for revisions
+
+- `docs/docs/installation/upgrade.md` ("Roll back with `helm rollback`") and `dev/guides/database-migrations.md` ("Rules for revisions") now say: a new column that cannot be empty has a server default; a revision does not use a value that a revision adds to a PostgreSQL enum type; a person who skips releases gets the revisions of several releases at one start, and the rollback of one release is what is supported.
+- Checked on `postgres:16-alpine` (PostgreSQL 16.16), 07:31:06Z to 07:31:09Z:
+  - `ALTER TYPE state ADD VALUE 'b'` then `INSERT ... ('b')` in one transaction: `ERROR:  unsafe use of new value "b" of enum type state`; after a commit, the insert of a new value succeeds;
+  - `ADD COLUMN ... NOT NULL` without a default on a table with a row: `contains null values`; an `INSERT` that does not set a `NOT NULL` column without a default: `violates not-null constraint`.
+
+### 6. Upgrade with the automatic migration off
+
+- `upgrade.md` ("Turn the automatic migration off") gives the order: `styrmin db migrate` with the new image and a user that can change the schema, then `helm upgrade`; and a pod that runs the command once, made with `kubectl run`, with the chart's ConfigMap `styrmin-config` and a Secret for the user.
+- Checked in the vCluster of the first E2E session below (`pytest-d469508c-395f-459a-b986-5b5873ac34c2`), by `<scratchpad>/scripts/try_db_migrate_pod.sh`, once the server Deployment was ready. The `kubectl run` ran from 07:21:43Z to 07:21:47Z, exit code 0, and printed `All migrations applied successfully. The database is at revision 859c9d31dc11.`, then `pod "styrmin-db-migrate" deleted from styrmin namespace`. Differences from the page: `STYRMIN_VERSION=latest`, and `"imagePullPolicy": "IfNotPresent"` added, because `kubectl run` pulls an image tagged `latest` from the registry and the session's image is local. The Secret held the user of `styrmin-secrets`, which is the server's own user in the E2E install; a separate user with more rights was not checked.
+
+### 7. What to do after a failed revision
+
+- `RevisionFailedError` (and so `StampFailedError`) ends with: ``Fix the cause of the error, then restart the server or run `styrmin db migrate`, or go back to the previous release with `helm rollback`. During a `helm upgrade`, the pod of the previous release keeps serving requests.`` `upgrade.md` ("When a database change fails") has the matching paragraph.
+- Tests that check the whole message: `test_migrate_database.py::test_migrate_database_rolls_back_everything_when_a_revision_fails` (4 variants), `test_server.py::test_server_start_exits_when_a_revision_fails` (2 variants), and the test of finding 2. Red: in run A, the 4 variants failed on the message.
+
+### 8. Warning on an unknown revision
+
+- The warning now ends with ``To bring the schema back to this version, run `styrmin db downgrade <head>` with the image of the newer release``, where `<head>` is the head of the running code.
+- Tests: `test_migrate_database.py::test_migrate_database_changes_nothing_on_a_database_at_an_unknown_revision` (8 variants, whole warning), `test_db.py::test_db_migrate_changes_nothing_on_a_database_at_an_unknown_revision`, `test_server.py::test_server_start_serves_requests_on_a_database_at_an_unknown_revision`. Red: in run A, the 8 variants and the `test_db.py` test failed. `contracts/server-start.md` quotes the new line.
+
+### 9. Installs created before v0.1.48
+
+- `docs/docs/beta-status.md` and the start of `upgrade.md` now say that `helm upgrade` alone applies to an install created on v0.1.48 or later. `upgrade.md` has a new part, "Find what your schema lacks".
+- Checked on this machine, from 07:19:38Z:
+  - `registry.opsmill.io/opsmill/styrmin:0.2.6` (`linux/arm64`), `styrmin db migrate` with `STYRMIN_DB_NAME=styrmin_reference` on an empty database of `postgres:16-alpine`: `All migrations applied successfully.`; `alembic_version` holds `859c9d31dc11`;
+  - `pg_dump --schema-only` of the reference, compared with `diff` to a database in the state `before_v0_1_48` of `backend/tests/unit/db/migration_states.py`: the differences are the table `alembic_version` and its primary key, the index `ix_backup_instance_id`, and the `\restrict` and `\unrestrict` lines;
+  - compared to a database built by `SQLModel.metadata.create_all` with the models of the working tree, which are those of v0.2.6 (`git diff v0.2.6 -- backend/styrmin_backend/db/models.py` is empty): 189 differing lines, all from the order of columns, `DEFAULT CURRENT_TIMESTAMP` against `DEFAULT now()`, the order of the values of `deploymentstate`, the names of the foreign keys on `backup.environment_backup_id` and `restore.environment_restore_id`, `alembic_version`, and the `\restrict` lines.
+- Not checked: the in-cluster variant of step 2, which relies on an `env` entry taking precedence over the same key from `envFrom` (Kubernetes API reference), and a real database created before v0.1.48.
+
+### 10. Install pages
+
+- `docs/docs/installation/digitalocean.md`: `--version "$STYRMIN_VERSION"` instead of `--version 0.1.24`, and `--timeout 15m` instead of `5m`, with one sentence on the 600 seconds of the startup probe.
+- `docs/docs/installation/vcluster-local.md`: `--timeout 15m` instead of `10m`.
+
+### 11. Changelog
+
+- `docs/docs/changelog.md`, "Unreleased": the entry "The server applies the database revisions when it starts", with "What's new" and "Migration", and the breaking change of `styrmin db stamp`.
+- Checked, 07:31:12Z: `styrmin db stamp` without a revision prints `Command "db stamp" parameter "--revision" requires an argument.` and exits with code 1.
+
+### Minor findings
+
+- `dev/adr/0091-server-applies-migrations-at-start.md`: the `helm rollback` to v0.2.6 moved from "Not verified" to a sentence that points to step 11.5 of this file. The ADR also describes `log_startup_message()`, `StampFailedError`, `hide_parameters=True` and the new warning.
+- `backend/tests/unit/server/test_configure_logging.py`: after each test, the fixture `restore_loguru` gives loguru the state it has at import: one stderr sink, and a patcher that changes nothing. Loguru has no public way to read the sinks and the patcher, and `configure(patcher=None)` keeps the current patcher.
+
+### Environment problem during the E2E runs
+
+The first E2E session, started at 07:17:21Z, stopped before any test: `vcluster create` failed with `exec /usr/bin/nsenter: exec format error`. On this machine, `alpine:latest` held only its `linux/amd64` variant (`ADD alpine-minirootfs-3.25.1-x86_64.tar.gz`), and vCluster runs `alpine` for its network check. `docker pull alpine:latest` at 07:19:08Z added the `linux/arm64` variant; the index digest stayed `sha256:deacde40308b…`, and `docker run --rm alpine:latest uname -m` printed `aarch64`. The network `vcluster.pytest-87caf4dc-9a8f-420e-a84e-5d4b2c5465a5` that the failed creation left was removed with `docker network rm`.
+
+### Checks after the fixes
+
+- No Python file changed between 07:17:07Z, before both E2E sessions, and 07:38:24Z. At that time, only the docstring of the fixture `prefect_api_url` in `test_server.py` changed, after all the runs below.
+- The new and changed tests, `uv run pytest -p no:cacheprovider -v -rf <node ids>`, 07:37:06Z to 07:37:47Z: `29 passed in 37.82s`. Each of these prints `PASSED`:
+  - `test_migrate_database.py`: `test_migrate_database_hides_the_parameters_of_a_failed_statement` (2), `test_migrate_database_rolls_back_when_recording_v0_2_6_fails` (2), `test_migrate_database_rolls_back_everything_when_a_revision_fails` (4), `test_migrate_database_changes_nothing_on_a_database_at_an_unknown_revision` (8), `test_migrate_database_stops_a_revision_that_waits_for_a_table_lock[postgresql]`;
+  - `test_server_startup.py`: all 4 tests;
+  - `test_configure_logging.py`: both tests;
+  - `test_server.py`: `test_server_start_logs_the_telemetry_line_then_migrates_before_uvicorn_starts`, `test_server_start_migrates_then_serves_requests_in_one_process`, `test_server_start_serves_requests_on_a_database_at_an_unknown_revision`, `test_server_start_exits_when_a_revision_fails` (2);
+  - `test_db.py`: `test_db_migrate_changes_nothing_on_a_database_at_an_unknown_revision`.
+- `uv run invoke test`, 07:30:19Z to 07:36:45Z: `1 failed, 6309 passed, 3 skipped, 41 warnings in 367.77s (0:06:07)`. The failure is `tests/unit/services/telemetry/test_sender.py::test_send_report_returns_false_when_the_connection_is_refused` (`assert 7.792871292011114 < 2`). Neither the change nor these fixes touch `services/telemetry/sender.py` or its test: `git diff --name-only origin/develop` lists neither. Whether it fails on `origin/develop` on this machine was not checked.
+- `uv run invoke format lint`, 07:37:51Z to 07:38:01Z, exit code 0: `1150 files left unchanged`, ruff and ty `All checks passed!`, rumdl `No issues found in 70 files`, `284/284 .graphql files passed validation.`
+- `uv run rumdl check --no-exclude` on the 9 changed Markdown files: `Success: No issues found in 9 files`.
+- `cd docs && pnpm build`, 07:24:53Z to 07:24:58Z, exit code 0, `[SUCCESS] Generated static files in "build".` with `onBrokenLinks: 'throw'`. In `docs/build/docs/installation/upgrade/index.html`, each of the anchors `find-what-your-schema-lacks`, `roll-back-with-helm-rollback`, `turn-the-automatic-migration-off` and `run-the-upgrade` exists once.
+
+### E2E runs after the fixes
+
+Server log, one session for both tests, Constitution §V:
+
+- (a) Node IDs: `backend/tests/e2e/test_server_telemetry.py::test_server_sends_daily_report[api-chromium]` and `backend/tests/e2e/test_server_database_migrations.py::test_server_records_the_latest_revision[api-chromium]`. The `[ui-chromium]` variants are skipped by their `api_only` markers.
+- (b) Command, from the repository root:
+
+  ```bash
+  sleep 365d | uv run pytest "backend/tests/e2e/test_server_telemetry.py" "backend/tests/e2e/test_server_database_migrations.py::test_server_records_the_latest_revision" -v -s --pdb 2>&1 | tee <scratchpad>/e2e/e2e-review-ci.log
+  ```
+
+- (c) Time: the session started at 07:19:18Z. pytest printed both `PASSED` lines before 07:22:44Z, the time at which the vCluster teardown started on the next line (`08:22:44` local time). The session took 207.67 s.
+- (d) Cluster: vCluster `pytest-d469508c-395f-459a-b986-5b5873ac34c2`, created and deleted by the session fixture. Kubeconfig: `/var/folders/h8/b5b4gccj4h5c0sjlqjymm1y40000gq/T/pytest-of-Simon/pytest-172/vcluster0/kubeconfig`.
+- (e) Output, without the fixture output that `-s` prints between the first node ID and its `PASSED`:
+
+  ```text
+  backend/tests/e2e/test_server_telemetry.py::test_server_sends_daily_report[api-chromium]
+  PASSED
+  backend/tests/e2e/test_server_database_migrations.py::test_server_records_the_latest_revision[api-chromium] PASSED
+  backend/tests/e2e/test_server_telemetry.py::test_server_sends_daily_report[ui-chromium] SKIPPED
+  backend/tests/e2e/test_server_database_migrations.py::test_server_records_the_latest_revision[ui-chromium] SKIPPED
+  ============= 2 passed, 2 skipped, 6 warnings in 207.67s (0:03:27) =============
+  ```
+
+`helm upgrade` from v0.2.6, in its own session, Constitution §V:
+
+- (a) Node ID: `backend/tests/e2e/test_server_database_migrations.py::test_helm_upgrade_from_v0_2_6_applies_the_revisions`. The test is not parametrised.
+- (b) Command, from the repository root:
+
+  ```bash
+  sleep 365d | uv run pytest "backend/tests/e2e/test_server_database_migrations.py::test_helm_upgrade_from_v0_2_6_applies_the_revisions" -v -s --pdb 2>&1 | tee <scratchpad>/e2e/e2e-review-upgrade.log
+  ```
+
+- (c) Time: the session started at 07:23:18Z. pytest printed `PASSED` at 07:28:25Z, the time at which the vCluster teardown started on the same line (`08:28:25` local time). `helm install` of chart 0.2.6 is `LAST DEPLOYED` `08:23:49` local time, and `helm upgrade` to `./helm/styrmin` `08:24:55` local time. The session took 310.40 s.
+- (d) Cluster: vCluster `pytest-1b311c4e-5af9-4327-8822-958cb9db2c25`, created and deleted by the session fixture. Kubeconfig: `/var/folders/h8/b5b4gccj4h5c0sjlqjymm1y40000gq/T/pytest-of-Simon/pytest-173/vcluster0/kubeconfig`.
+- (e) Output, without the `helm` and `docker compose build` output between the node ID and `PASSED`, and without the vCluster teardown line that follows `PASSED` on the same line:
+
+  ```text
+  backend/tests/e2e/test_server_database_migrations.py::test_helm_upgrade_from_v0_2_6_applies_the_revisions
+  PASSED
+  ================== 1 passed, 3 warnings in 310.40s (0:05:10) ===================
+  ```
+
+After each session printed its summary, its `sleep 365d` pipeline was stopped. At 07:28:48Z, `vcluster list --driver=docker` listed no vCluster, and `docker ps -a` and `docker network ls` listed nothing named after `vcluster` or `pytest`.

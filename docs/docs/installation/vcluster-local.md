@@ -331,7 +331,7 @@ helm upgrade --install styrmin \
   --version "$STYRMIN_VERSION" \
   -n styrmin --create-namespace \
   -f styrmin-values.yaml \
-  --wait --timeout 10m
+  --wait --timeout 15m
 ```
 
 The chart installs the Styrmin server and its task worker, the Styrmin

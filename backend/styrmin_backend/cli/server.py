@@ -11,6 +11,7 @@ from rich.console import Console
 from styrmin_backend import config
 from styrmin_backend.db.migrate import DatabaseMigrationError, migrate_database
 from styrmin_backend.server.logging import configure_logging
+from styrmin_backend.services.telemetry.state import log_startup_message
 
 server_app = App(name="server", help="Server management commands.")
 console = Console()
@@ -44,9 +45,12 @@ def start(
     if reload:
         console.print("[yellow]Auto-reload enabled (development mode)[/yellow]")
 
+    configure_logging(config.SETTINGS.log_level)
+    # Before the database step, which waits for the database, so that the line appears even
+    # when the database is down (spec 020, FR-010).
+    log_startup_message(config.SETTINGS.telemetry)
     # Before uvicorn starts its processes, so that a failed revision stops the command
     # instead of making uvicorn restart its processes without end (spec 034, research R1).
-    configure_logging(config.SETTINGS.log_level)
     try:
         asyncio.run(
             migrate_database(apply=config.SETTINGS.database.db_migrate_on_start)

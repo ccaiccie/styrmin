@@ -48,12 +48,13 @@ Immutable dataclass. `UNKNOWN_REVISION` returns a result with `applied=()` and t
 
 ### Errors
 
-All are subclasses of `DatabaseMigrationError(Exception)`. Each message is complete on its own and never contains the database URL.
+All are subclasses of `DatabaseMigrationError(Exception)`. Each message is complete on its own and never contains the database URL. The engine of `migrate_database()` has `hide_parameters=True`, so the message of a failed statement does not list its parameters.
 
 | Error | Raised when | Attributes | The message says |
 | --- | --- | --- | --- |
 | `DatabaseTooOldError` | `BEFORE_V0_1_48` | none | The database was created before v0.1.48; nothing was changed; either reinstall with an empty database or bring the schema to `859c9d31dc11` by hand and run `styrmin db stamp 859c9d31dc11`; see `https://docs.styrmin.app/docs/installation/upgrade#database-created-before-v0148` |
-| `RevisionFailedError` | A revision raised, including a lock timeout | `revision: str`, `__cause__` | Revision `<id>` failed: `<error type>: <error message>`; the database was left at `<recorded before>` |
+| `RevisionFailedError` | A revision raised, including a lock timeout | `revision: str`, `__cause__` | Revision `<id>` failed: `<error type>: <error message>`; the database was left at `<recorded before>`. Fix the cause of the error, then restart the server or run `styrmin db migrate`, or go back to the previous release with `helm rollback`. During a `helm upgrade`, the pod of the previous release keeps serving requests. |
+| `StampFailedError`, a subclass of `RevisionFailedError` | Recording `859c9d31dc11` on a `V0_2_6` database raised, for example for a user that cannot create a table | as `RevisionFailedError`, with `revision="859c9d31dc11"` | Recording revision `859c9d31dc11` (v0.2.6) failed: `<error type>: <error message>`; the database was left with no recorded revision. Then the same next step |
 | `DatabaseBehindError` | `apply=False` and the state is `EMPTY`, `V0_2_6` or `BEHIND` | `recorded: str \| None`, `head: str` | The database is at `<recorded or "no recorded revision">`, the code needs `<head>`; automatic migration is off (`STYRMIN_DB_MIGRATE_ON_START=false`); run `styrmin db migrate` |
 
 ### Constants

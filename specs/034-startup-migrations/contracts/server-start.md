@@ -23,8 +23,9 @@ The server opens its HTTP socket, and `/health` answers, only after step 5.
 | `BEFORE_V0_1_48` | Nothing | ERROR: `DatabaseTooOldError` message | Exits non-zero |
 | `BEHIND` | Pending revisions | INFO: database at `<recorded>`; INFO per applied revision; INFO: database at `<head>` | Starts |
 | `UP_TO_DATE` | Nothing | INFO: database at `<head>`, nothing to apply | Starts |
-| `UNKNOWN_REVISION` | Nothing | WARNING: database at `<revision>`, unknown to this version of Styrmin; a rollback of one release is supported; nothing applied | Starts |
-| Any, a revision raises | Nothing (rolled back) | ERROR: `RevisionFailedError` message, with the revision id and the error | Exits non-zero |
+| `UNKNOWN_REVISION` | Nothing | WARNING: database at `<revision>`, unknown to this version of Styrmin; a rollback of one release is supported; nothing applied. To bring the schema back to this version, run `styrmin db downgrade <head>` with the image of the newer release | Starts |
+| Any, a revision raises | Nothing (rolled back) | ERROR: `RevisionFailedError` message, with the revision id, the error and what to do next | Exits non-zero |
+| `V0_2_6`, recording `859c9d31dc11` raises | Nothing (rolled back) | ERROR: `StampFailedError` message, which starts with `Recording revision 859c9d31dc11 (v0.2.6) failed` | Exits non-zero |
 
 `MIGRATE_ON_START=false`:
 
@@ -37,7 +38,7 @@ The server opens its HTTP socket, and `/health` answers, only after step 5.
 
 ## The database step of `styrmin server start`
 
-It runs `migrate_database()` inside `asyncio.run()` before `uvicorn.run()`, on its own engine. It never uses the application's cached engine (`get_async_engine()`), so no connection of its event loop reaches uvicorn's loop.
+It configures logging and logs the telemetry line, then runs `migrate_database()` inside `asyncio.run()` before `uvicorn.run()`, on its own engine. The telemetry line is logged once per process: when uvicorn runs one process, the application start runs in the same process and does not log it again; with `--workers N`, each worker process logs it once. It never uses the application's cached engine (`get_async_engine()`), so no connection of its event loop reaches uvicorn's loop.
 
 ## Exit codes
 
@@ -54,4 +55,4 @@ It runs `migrate_database()` inside `asyncio.run()` before `uvicorn.run()`, on i
 
 ## Secrecy
 
-No log line and no error message contains the database URL, the host string with credentials, or the password, in any state or failure.
+No log line and no error message contains the database URL, the host string with credentials, or the password, in any state or failure. The engine of `migrate_database()` has `hide_parameters=True`, so the message of a failed statement does not list the parameters that a revision binds.

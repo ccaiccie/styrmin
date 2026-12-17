@@ -6,6 +6,8 @@ import os
 import secrets
 import subprocess
 import sys
+import traceback
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,6 +22,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from styrmin_backend import config
+from styrmin_backend.db import migrate
 from styrmin_backend.db.migrate import (
     MIGRATION_LOCK_KEY,
     MIGRATIONS_DIR,
@@ -31,8 +34,10 @@ from styrmin_backend.db.migrate import (
     DatabaseTooOldError,
     MigrationResult,
     RevisionFailedError,
+    StampFailedError,
     migrate_database,
 )
+from styrmin_backend.db.models import SQLModel
 from tests.unit.db import migration_states
 from tests.unit.db.migration_states import (
     ADD_PROBE_COLUMN_SOURCE,
@@ -53,6 +58,34 @@ if TYPE_CHECKING:
 
 #: Logged by a process that finds the migration lock taken, before it waits (research R4).
 WAIT_MESSAGE = "another server process is applying database revisions; waiting"
+
+#: The end of the message of a failed revision: what to do next.
+NEXT_STEP = (
+    "Fix the cause of the error, then restart the server or run `styrmin db migrate`, "
+    "or go back to the previous release with `helm rollback`. During a `helm upgrade`, "
+    "the pod of the previous release keeps serving requests."
+)
+
+#: The secret access key of the backup storage location that ``_store_a_secret()`` adds.
+SECRET_ACCESS_KEY = "secret-access-key-of-the-storage-location"
+
+#: For ``script_copy()``: a data revision that reads a secret access key, binds it as a parameter
+#: of a statement, and fails on a column that does not exist. The database's error names the
+#: column, not the value.
+SECRET_PARAMETER_REVISION_SOURCE = """
+def upgrade() -> None:
+    connection = op.get_bind()
+    secret = connection.execute(
+        sa.text("SELECT secret_access_key FROM backupstoragelocation")
+    ).scalar_one()
+    connection.execute(
+        sa.text(
+            "UPDATE backupstoragelocation SET secret_access_key = :secret "
+            "WHERE no_such_column IS NULL"
+        ),
+        {"secret": secret},
+    )
+"""
 
 #: For ``script_copy()``: a revision that keeps the migration lock long enough for the other
 #: processes of the test to find it taken.
@@ -248,12 +281,15 @@ async def test_migrate_database_changes_nothing_on_a_database_at_an_unknown_revi
         stamped=None,
         recorded_after=recorded,
     )
-    assert [level for level, _ in warnings_logged] == ["WARNING"], warnings_logged
-    message = warnings_logged[0][1]
-    assert f"revision {UNKNOWN_REVISION}," in message
-    # Only the unknown revisions are named.
-    assert head() not in message
-    assert "a rollback of one release is supported" in message
+    assert warnings_logged == [
+        (
+            "WARNING",
+            f"The database is at revision {UNKNOWN_REVISION}, unknown to this version of "
+            "Styrmin; a rollback of one release is supported; nothing applied. To bring the "
+            f"schema back to this version, run `styrmin db downgrade {head()}` with the image "
+            "of the newer release",
+        )
+    ]
     assert await schema_snapshot(database_url) == before
 
 
@@ -429,8 +465,10 @@ async def test_migrate_database_rolls_back_everything_when_a_revision_fails(
     assert error.value.revision == EXTRA_REVISION
     assert isinstance(error.value.__cause__, RuntimeError)
     message = str(error.value)
-    assert f"Revision {EXTRA_REVISION} failed: RuntimeError: {FAILURE_TEXT}" in message
-    assert f"the database was {left_at}." in message
+    assert message == (
+        f"Revision {EXTRA_REVISION} failed: RuntimeError: {FAILURE_TEXT}; "
+        f"the database was {left_at}. {NEXT_STEP}"
+    )
     after = await schema_snapshot(url_with_password)
     assert after == before
     assert after.recorded == recorded
@@ -440,6 +478,95 @@ async def test_migrate_database_rolls_back_everything_when_a_revision_fails(
     for secret in secrets_in_url:
         assert secret not in "\n".join(logged)
         assert secret not in message
+
+
+async def _store_a_secret(url: str) -> None:
+    """Add a backup storage location whose secret access key is ``SECRET_ACCESS_KEY``."""
+    table = SQLModel.metadata.tables["backupstoragelocation"]
+    engine = create_async_engine(url, poolclass=NullPool)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                table.insert().values(
+                    id=uuid.uuid4(),
+                    name="garage",
+                    endpoint="http://garage:3900",
+                    bucket="backups",
+                    region="garage",
+                    access_key_id="GK0123",
+                    secret_access_key=SECRET_ACCESS_KEY,
+                )
+            )
+    finally:
+        await engine.dispose()
+
+
+async def test_migrate_database_hides_the_parameters_of_a_failed_statement(
+    database_url: str, tmp_path: Path, logged: list[str]
+) -> None:
+    copy = migration_states.script_copy(tmp_path, SECRET_PARAMETER_REVISION_SOURCE)
+    await migration_states.up_to_date(database_url)
+    await _store_a_secret(database_url)
+
+    with pytest.raises(RevisionFailedError) as error:
+        await migrate_database(apply=True, script_location=copy)
+
+    assert error.value.revision == EXTRA_REVISION
+    assert isinstance(error.value.__cause__, DBAPIError)
+    # What uvicorn logs when the application start fails: the error, its cause and their tracebacks.
+    shown = "".join(traceback.format_exception(error.value))
+    assert "no_such_column" in shown
+    assert SECRET_ACCESS_KEY not in shown
+    assert SECRET_ACCESS_KEY not in "\n".join(logged)
+
+
+async def _url_that_cannot_create_a_table(url: str) -> str:
+    """``url`` for a user that can read the database but not create a table in it.
+
+    SQLite: the file opened read-only. PostgreSQL: a new role, which neither owns the database
+    nor has the CREATE privilege on the schema ``public`` (PostgreSQL 15 and later).
+    """
+    parsed = make_url(url)
+    if parsed.get_backend_name() == "sqlite":
+        return f"sqlite+aiosqlite:///file:{parsed.database}?mode=ro&uri=true"
+    role = f"styrmin_{secrets.token_hex(4)}"
+    password = secrets.token_hex(16)
+    engine = create_async_engine(url, isolation_level="AUTOCOMMIT", poolclass=NullPool)
+    try:
+        async with engine.connect() as connection:
+            await connection.execute(
+                text(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+            )
+    finally:
+        await engine.dispose()
+    return parsed.set(username=role, password=password).render_as_string(
+        hide_password=False
+    )
+
+
+async def test_migrate_database_rolls_back_when_recording_v0_2_6_fails(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database user without the right to create a table cannot record a revision."""
+    await migration_states.v0_2_6(database_url)
+    before = await schema_snapshot(database_url)
+    monkeypatch.setattr(
+        config.SETTINGS.database,
+        "db_url",
+        await _url_that_cannot_create_a_table(database_url),
+    )
+
+    with pytest.raises(StampFailedError) as error:
+        await migrate_database(apply=True)
+
+    assert error.value.revision == V0_2_6_REVISION
+    assert isinstance(error.value.__cause__, DBAPIError)
+    message = str(error.value)
+    assert message.startswith(f"Recording revision {V0_2_6_REVISION} (v0.2.6) failed: ")
+    assert message.endswith(
+        f"; the database was left with no recorded revision. {NEXT_STEP}"
+    )
+    assert await schema_snapshot(database_url) == before
 
 
 async def _wait_until_ready(
@@ -506,8 +633,10 @@ async def test_migrate_database_applies_a_revision_once_when_three_processes_sta
 
 @pytest.mark.parametrize("database_url", ["postgresql"], indirect=True)
 async def test_migrate_database_stops_a_revision_that_waits_for_a_table_lock(
-    database_url: str, tmp_path: Path
+    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Shorter than the 10 seconds of production, so that the test does not wait them.
+    monkeypatch.setattr(migrate, "MIGRATION_LOCK_TIMEOUT", "500ms")
     copy = migration_states.script_copy(tmp_path, ADD_PROBE_COLUMN_SOURCE)
     await migration_states.up_to_date(database_url)
     before = await schema_snapshot(database_url)

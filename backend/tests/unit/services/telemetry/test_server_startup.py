@@ -9,6 +9,7 @@ from fastapi import FastAPI
 
 from styrmin_backend.config import TelemetrySettings
 from styrmin_backend.server import app as server_app
+from styrmin_backend.services.telemetry import state
 
 STEPS = (
     "wait_for_database",
@@ -18,6 +19,8 @@ STEPS = (
     "initialize_utilities",
     "initialize_internal_drivers",
 )
+
+TELEMETRY_LINE = "info: Telemetry is off (STYRMIN_TELEMETRY_ENABLED=false)."
 
 
 @pytest.fixture
@@ -35,7 +38,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     manager = MagicMock(initialize=record("prefect_manager.initialize"))
 
     monkeypatch.setattr(server_app, "config", config)
-    monkeypatch.setattr(server_app, "logger", logger)
+    monkeypatch.setattr(state, "logger", logger)
+    # As in a new process: no telemetry line logged yet.
+    monkeypatch.setattr(state, "_startup_message_logged", False)
     monkeypatch.setattr(server_app, "configure_logging", MagicMock())
     monkeypatch.setattr(server_app, "get_manager", lambda: manager)
     for step in STEPS:
@@ -49,7 +54,7 @@ async def test_telemetry_line_comes_before_the_database_wait_and_the_id_after_th
     await server_app.app_initialization(FastAPI())
 
     assert calls == [
-        "info: Telemetry is off (STYRMIN_TELEMETRY_ENABLED=false).",
+        TELEMETRY_LINE,
         "wait_for_database",
         "migrate_database",
         "bootstrap_default_admin_from_settings",
@@ -58,6 +63,18 @@ async def test_telemetry_line_comes_before_the_database_wait_and_the_id_after_th
         "initialize_utilities",
         "initialize_internal_drivers",
     ]
+
+
+async def test_app_start_does_not_log_the_telemetry_line_that_its_process_logged(
+    calls: list[str],
+) -> None:
+    """``styrmin server start`` logs the line, then uvicorn runs the app start in its process."""
+    state.log_startup_message(server_app.config.SETTINGS.telemetry)
+
+    await server_app.app_initialization(FastAPI())
+
+    assert calls.count(TELEMETRY_LINE) == 1
+    assert calls[:2] == [TELEMETRY_LINE, "wait_for_database"]
 
 
 @pytest.mark.usefixtures("calls")

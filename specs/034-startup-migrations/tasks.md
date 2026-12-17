@@ -416,19 +416,19 @@ description: "Tasks for spec 034: the server applies pending database migrations
 
 - [X] T056 Run the `deslop` skill on the whole change (`git diff develop...HEAD` plus uncommitted changes), apply its fixes, then run T054 again.
 - [X] T057 Read `~/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md` and apply its maintainability review to the whole change. Fix its findings, record those kept with a reason in `specs/034-startup-migrations/local-validation.md`, then run T054 again.
-- [ ] T058 Run every scenario of `specs/034-startup-migrations/quickstart.md` locally, in depth, steps 1 to 12. That includes:
+- [X] T058 Run every scenario of `specs/034-startup-migrations/quickstart.md` locally, in depth, steps 1 to 12. That includes:
   - the local proof with PR #631's revision added locally only (step 3);
   - the lock timeout (step 6);
   - `helm upgrade` from v0.2.6 with a client that calls the API every second (step 11);
   - `helm rollback` to v0.2.6 and the pod stopped during a migration (step 11).
-  For each step, record in `specs/034-startup-migrations/local-validation.md` the command, the output that proves the result, and the ISO 8601 time. Any unexpected result is a defect: fix it, then run the affected steps and T054 again.
-- [ ] T059 Check `specs/034-startup-migrations/local-validation.md`:
+  For each step, record in `specs/034-startup-migrations/local-validation.md` the command, the output that proves the result, and the ISO 8601 time. Any unexpected result is a defect: fix it, then run the affected steps and T054 again. Done on 2026-12-16/17 (local-validation.md, "Quickstart (T058)"). Step 11.4: one refused connection per rollout on the in-cluster client; it also happens on v0.2.6 alone, so the user decided on 2026-12-17 to handle it in a separate issue.
+- [X] T059 Check `specs/034-startup-migrations/local-validation.md`:
   - it holds the Constitution §V evidence for both E2E tests, as they stand after T056 to T058; run them again if the code changed after their last run;
-  - it holds a result for every quickstart step.
+  - it holds a result for every quickstart step. Done: both E2E tests re-run after the last code change (local-validation.md, "Code review fixes").
 
 ### Reviews and pull request preparation (user's global rules)
 
-- [ ] T060 Start a subagent that did not write the change. It runs the `code-review` skill on the whole change at level `high`, and checks that it reviewed this checkout. Fix CRITICAL findings, fix or justify IMPORTANT ones, list MINOR ones, and record each in `specs/034-startup-migrations/local-validation.md` (section "Code review"). Then run T054 again.
+- [X] T060 Start a subagent that did not write the change. It runs the `code-review` skill on the whole change at level `high`, and checks that it reviewed this checkout. Fix CRITICAL findings, fix or justify IMPORTANT ones, list MINOR ones, and record each in `specs/034-startup-migrations/local-validation.md` (section "Code review"). Then run T054 again. Done on 2026-12-17: 0 CRITICAL, 12 IMPORTANT, 16 MINOR; 11 IMPORTANT fixed, 1 kept (Fatih Acar's review, in the PR description); local-validation.md, "Code review fixes".
 - [ ] T061 Start another subagent that did not write the change. It runs the `security-review` skill on the branch's commits, after checking that `origin/HEAD` points at `develop`. Fix High, fix or justify Medium, list Low, and record each in `specs/034-startup-migrations/local-validation.md` (section "Security review"). Then run T054 again.
 - [ ] T062 Draft the commit message(s) and the pull request description with the `writing-pr-desc` skill, in the /no-fluff style:
   - a summary of at most 3 lines;

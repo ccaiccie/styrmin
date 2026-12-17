@@ -60,10 +60,19 @@ else:
 #: A start that fails must exit within this time, not restart its processes without end.
 START_FAILURE_TIMEOUT = 60
 
+#: The telemetry line of a server started with ``_server_env()`` (spec 020, FR-010).
+TELEMETRY_LINE = "Telemetry is off (STYRMIN_TELEMETRY_ENABLED=false)."
+
 
 @pytest.fixture(autouse=True)
 def configure_logging(mocker: MockerFixture) -> MagicMock:
     return mocker.patch("styrmin_backend.cli.server.configure_logging")
+
+
+@pytest.fixture(autouse=True)
+def log_startup_message(mocker: MockerFixture) -> MagicMock:
+    """The telemetry line, logged once per process; the subprocess tests log the real one."""
+    return mocker.patch("styrmin_backend.cli.server.log_startup_message")
 
 
 @pytest.fixture(autouse=True)
@@ -178,16 +187,21 @@ def test_server_start_with_config_file(mocker: MockerFixture) -> None:
     mock_config.SETTINGS.initialize.assert_called_once_with(config_path)
 
 
-def test_server_start_migrates_the_database_before_uvicorn_starts(
+def test_server_start_logs_the_telemetry_line_then_migrates_before_uvicorn_starts(
     mocker: MockerFixture,
     configure_logging: MagicMock,
+    log_startup_message: MagicMock,
     migrate_database: AsyncMock,
 ) -> None:
+    """The telemetry line comes before the database wait, which ``migrate_database()`` runs."""
     events: list[str] = []
     mock_config = mocker.patch("styrmin_backend.cli.server.config")
     mock_config.SETTINGS.log_level = "DEBUG"
     mock_config.SETTINGS.database.db_migrate_on_start = False
     configure_logging.side_effect = lambda level: events.append(f"logging {level}")
+    log_startup_message.side_effect = lambda settings: events.append(
+        f"telemetry {settings is mock_config.SETTINGS.telemetry}"
+    )
     migrate_database.side_effect = lambda *, apply: events.append(f"migrate {apply}")
     mock_uvicorn = mocker.patch("styrmin_backend.cli.server.uvicorn")
     mock_uvicorn.run.side_effect = lambda *_args, **_kwargs: events.append("uvicorn")
@@ -196,7 +210,7 @@ def test_server_start_migrates_the_database_before_uvicorn_starts(
         server_app(["start"])
 
     assert exc_info.value.code == 0
-    assert events == ["logging DEBUG", "migrate False", "uvicorn"]
+    assert events == ["logging DEBUG", "telemetry True", "migrate False", "uvicorn"]
 
 
 def test_server_start_prints_the_migration_error_and_exits_1_before_uvicorn(
@@ -218,9 +232,12 @@ def test_server_start_prints_the_migration_error_and_exits_1_before_uvicorn(
     mock_uvicorn.run.assert_not_called()
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def prefect_api_url() -> Iterator[str]:
-    """A temporary Prefect server, for the Prefect set-up of the application start."""
+    """A temporary Prefect server, for the Prefect set-up of the application start.
+
+    One for the module, because it takes about 5 seconds to start.
+    """
     with prefect_test_harness():
         url = get_current_settings().api.url
         assert url is not None
@@ -315,6 +332,8 @@ async def test_server_start_migrates_then_serves_requests_in_one_process(
     assert (await schema_snapshot(postgres_url)).recorded == (head(),)
     # The pre-start step applied the revision; the application start found nothing to apply.
     assert server_log.count(f"Applied database revision {head()}") == 1
+    # uvicorn runs the application start in the process that logged the line before the migration.
+    assert server_log.count(TELEMETRY_LINE) == 1, server_log
     assert (
         f"The database is at revision {head()}, the latest: nothing to apply"
         in server_log
@@ -336,7 +355,9 @@ async def test_server_start_serves_requests_on_a_database_at_an_unknown_revision
     assert username == "admin"
     warning = (
         f"The database is at revision {UNKNOWN_REVISION}, unknown to this version of "
-        "Styrmin; a rollback of one release is supported; nothing applied"
+        "Styrmin; a rollback of one release is supported; nothing applied. To bring the "
+        f"schema back to this version, run `styrmin db downgrade {head()}` with the image "
+        "of the newer release"
     )
     assert any(
         "WARNING" in line and warning in line for line in server_log.splitlines()
@@ -400,11 +421,18 @@ async def test_server_start_exits_when_a_revision_fails(
     )
 
     assert returncode == exit_code, log
-    assert (
+    failure = (
         f"Revision {EXTRA_REVISION} failed: RuntimeError: {FAILURE_TEXT}; "
-        f"the database was left at {head()}."
-    ) in log
+        f"the database was left at {head()}. Fix the cause of the error, then restart the "
+        "server or run `styrmin db migrate`, or go back to the previous release with "
+        "`helm rollback`. During a `helm upgrade`, the pod of the previous release keeps "
+        "serving requests."
+    )
+    assert failure in log
     assert "Uvicorn running on" not in log
+    # Logged before the database step, so also when that step fails (spec 020, FR-010).
+    assert log.count(TELEMETRY_LINE) == 1, log
+    assert log.index(TELEMETRY_LINE) < log.index(failure)
 
 
 @FAILED_START
