@@ -427,10 +427,11 @@ The `environment_deleted` log line of an environment delete ends with
 
 #### Objects left by earlier versions
 
-Every Styrmin release up to and including v0.1.56 did not remove these
-objects when you deleted an environment or a BSL. They stay in the
-cluster, and the Secret still holds the BSL's S3 keys. List the objects
-of every BSL and the ID of each BSL that Styrmin still lists:
+Styrmin releases published before the fix of
+[issue #475](https://github.com/opsmill/styrmin/issues/475) did not
+remove these objects when you deleted an environment or a BSL. They stay
+in the cluster, and the Secret still holds the BSL's S3 keys. List the
+objects of every BSL and the ID of each BSL that Styrmin still lists:
 
 ```bash
 kubectl get backupstoragelocations.velero.io,secrets -n styrmin \
