@@ -41,6 +41,9 @@ requests. See [Upgrade Styrmin](./installation/upgrade.md).
 
 #### Migration
 
+- Before the upgrade,
+  [back up the databases](./installation/upgrade.md#back-up-the-databases).
+  To roll back, restore them.
 - On an install created on v0.1.48 or later, run `helm upgrade` and no
   other command. Pass your values file with `-f` rather than
   `--reuse-values`, so that the server gets the startup probe of the new

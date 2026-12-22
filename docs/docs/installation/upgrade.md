@@ -7,7 +7,8 @@ description: Upgrade a Styrmin install with helm upgrade. The server applies the
 
 ## Upgrade Styrmin
 
-To upgrade Styrmin, run `helm upgrade` with the chart of the new release.
+To upgrade Styrmin, [back up the databases](#back-up-the-databases), then
+run `helm upgrade` with the chart of the new release.
 When the new server starts, it applies the database changes of the release
 before it serves requests. On an install created on v0.1.48 or later, you
 run no other command.
@@ -15,6 +16,23 @@ run no other command.
 A database that was created before v0.1.48 and has no recorded revision
 needs a manual step first: see
 [Database created before v0.1.48](#database-created-before-v0148).
+
+### Back up the databases
+
+Before each upgrade, back up the databases of Styrmin and of its Prefect
+server. A Styrmin backup of a deployment or an environment does not contain
+them, and you need them to [roll back](#roll-back-an-upgrade). For a release
+named `styrmin` that uses the PostgreSQL of the chart:
+
+```shell
+for db in styrmin prefect; do
+  kubectl exec -n styrmin styrmin-postgresql-0 -- sh -c \
+    'PGPASSWORD="$(cat "$POSTGRES_PASSWORD_FILE")" pg_dump -U "$POSTGRES_USER" -Fc '"$db" \
+    > "$db.dump"
+done
+```
+
+If you run your own PostgreSQL server, back up the same two databases there.
 
 ### Run the upgrade
 
@@ -114,7 +132,8 @@ The message ends with what to do next:
   the server container then applies the revisions. To apply them without
   waiting for it, run `styrmin db migrate`, as in
   [Turn the automatic migration off](#turn-the-automatic-migration-off).
-- Or go back to the previous release with `helm rollback`.
+- Or go back to the previous release, as in
+  [Roll back an upgrade](#roll-back-an-upgrade).
 
 The chart keeps the default rolling update of the server Deployment. With
 one replica, the pod of the previous release keeps serving requests until
@@ -193,8 +212,7 @@ does not run this command for you. Upgrade in this order:
 1. Run `styrmin db migrate` with the image of the release you upgrade to,
    and with a database user that can create and alter tables. The pods of
    the current release keep serving requests, because each revision keeps
-   the code of the previous release working (see
-   [Roll back with `helm rollback`](#roll-back-with-helm-rollback)).
+   the code of the previous release working.
 2. Run `helm upgrade`, as in [Run the upgrade](#run-the-upgrade). The new
    server finds the database at the latest revision and starts.
 
@@ -232,37 +250,36 @@ kubectl delete secret styrmin-db-migrate -n styrmin
 The pod prints `All migrations applied successfully. The database is at
 revision <revision>.`, and `--rm` deletes it when the command ends.
 
-### Roll back with `helm rollback`
+### Roll back an upgrade
 
-`helm rollback` to v0.2.6, from the first release that applies the
-revisions at start, needs no database step. The v0.2.6 server does not read
-the recorded revision. It creates only the tables that are missing, then
-serves on the newer schema. A later `helm upgrade` finds the database at the
-latest revision and applies nothing.
+To go back to the previous release, restore the databases that you
+[backed up](#back-up-the-databases) before the upgrade, then run
+`helm rollback`. What Styrmin recorded after the backup is lost.
 
-This works because each Styrmin revision keeps the code of the previous
-release working:
+1. Stop the servers that use the databases:
 
-- A revision only adds tables, columns, indexes or constraints. It drops or
-  renames one only a release after the code stopped using it.
-- A new column that cannot be empty has a default value in the database.
-  The code of the previous release does not set the column, and without a
-  default, PostgreSQL refuses the rows that this code adds.
+   ```shell
+   kubectl scale -n styrmin --replicas=0 \
+     deployment/styrmin-server deployment/styrmin-task-worker deployment/prefect-server
+   kubectl wait -n styrmin --for=delete pod --timeout=2m \
+     -l 'app.kubernetes.io/component in (server, task-worker)'
+   ```
 
-Between two releases that both apply the revisions at start, the older
-server finds a recorded revision that it does not know. It applies nothing,
-logs a warning that names the revision, and starts. A rollback of one
-release is supported. To go back more than one release, the revisions must
-be undone by hand with `styrmin db downgrade`, run with the image of the
-newer release. The warning names the revision to give it: the latest
-revision of the release you went back to.
+2. Restore the databases. This deletes the current ones:
 
-When you upgrade across several releases at once, the server applies the
-revisions of all of them at one start, in one transaction. A revision
-therefore does not use a value that another revision adds to a PostgreSQL
-enum type: PostgreSQL refuses such a value until the transaction that added
-it ends. A `helm rollback` after such an upgrade goes back more than one
-release, so undo the revisions first, as described above.
+   ```shell
+   for db in styrmin prefect; do
+     kubectl exec -i -n styrmin styrmin-postgresql-0 -- sh -c \
+       'PGPASSWORD="$(cat "$POSTGRES_PASSWORD_FILE")" pg_restore -U "$POSTGRES_USER" --clean --create --exit-on-error -d postgres' \
+       < "$db.dump"
+   done
+   ```
+
+3. Go back to the previous release, which also starts the servers again:
+
+   ```shell
+   helm rollback styrmin -n styrmin --wait --timeout 15m
+   ```
 
 ### Database created before v0.1.48
 

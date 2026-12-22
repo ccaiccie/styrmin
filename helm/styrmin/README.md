@@ -325,8 +325,8 @@ The new `styrmin-server` applies the pending database revisions when it starts, 
 `/health`, so `helm upgrade` needs no database command. With `--wait`, `--atomic` (Helm 3) or
 `--rollback-on-failure` (Helm 4), give `--timeout` a value longer than the startup probe's 600
 seconds, for example `--timeout 15m`. [Upgrade Styrmin](https://docs.styrmin.app/docs/installation/upgrade)
-describes what the server does with each database state, how to turn the automatic migration off,
-and what to do with a database created before v0.1.48.
+describes how to back up the databases and roll back, what the server does with each database state,
+how to turn the automatic migration off, and what to do with a database created before v0.1.48.
 
 Helm never updates the CRDs in a chart's `crds/` directory. Before each install and upgrade, a
 hook Job of the agent subchart (`styrmin-agent.crdUpgrade.enabled`, `true` by default) applies the
