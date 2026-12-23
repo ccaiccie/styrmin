@@ -104,6 +104,10 @@ links to the page that explains it.
 - Run the actions of a driver version at the commit that the driver version
   was loaded from. A push to the driver's branch does not change the actions
   of the deployments that use it.
+- Check a driver and view the Helm values that it renders on your machine,
+  without a Styrmin server or a cluster, with `styrmin-driver check`,
+  `render`, `diff` and `context`. See
+  [`styrmin-driver`](./reference/styrmin-driver.md).
 
 ### Writing scripts with the Python SDK
 
@@ -136,13 +140,18 @@ first release with the change.
 
 ### If you install or upgrade Styrmin
 
-<!--
-  TODO(beta): the chart does not run `styrmin db migrate`, and the server only
-  creates missing tables when it starts (`SQLModel.metadata.create_all`). Releases
-  since the alpha add columns and data revisions. Document how a Helm install
-  applies them, or add a migration step to the chart, before the beta ships.
--->
-
+- On an install created on v0.1.48 or later, upgrade with `helm upgrade`
+  alone. The server applies the pending database revisions when it starts,
+  before it serves requests, also on a database that a server of v0.1.48 to
+  v0.2.6 built. Give `helm upgrade --wait` a `--timeout` longer than 600
+  seconds, the time that the server's startup probe allows. If the server's
+  database user cannot create or alter tables, set
+  `styrmin.database.migrateOnStart: false` and run `styrmin db migrate`
+  yourself before the upgrade. A database created before v0.1.48 that has no
+  recorded revision needs a manual step, and the upgrade page shows how to
+  find what its schema lacks. See
+  [Upgrade Styrmin](./installation/upgrade.md) (the first release after
+  v0.2.6).
 - Run Kubernetes 1.25 or later. Earlier versions do not check the validation
   rules of the agent's CRDs. The agent installs the FluxCD v2.10 controllers,
   which work on Kubernetes 1.25 to 1.37. The FluxCD project supports them only
@@ -225,6 +234,33 @@ first release with the change.
 - Check the scripts and procedures that delete environments. Deleting an
   environment deletes its deployments and its environment backups (v0.1.46).
   Before, the request failed when the environment had deployments.
+- Find the deployments whose driver version declares a service `scope: external`
+  and renders its own Ingress for it. Of the drivers that OpsMill ships in
+  `driver/examples`, only `generic-app` driver version 1 does. Styrmin now
+  builds an Ingress for each external service, so these deployments have two
+  Ingresses on the same host once they run a release that includes this
+  change, before any driver version change. The number of the Styrmin release
+  that includes this change is not known yet. `generic-app` version 2,
+  `infrahub` version 6 and `infrahub-enterprise` version 5 declare an external
+  service and render no Ingress for it. An apply error on an Ingress now fails
+  the deploy flow, so an ingress controller that rejects a duplicate host and
+  path could fail the deploy flow of a deployment with two Ingresses. This is
+  plausible and not verified. See
+  [Migrate a driver whose external service renders its own Ingress](./drivers/migrating-external-service-ingress.md).
+- Expect a short interruption when you move a running Infrahub deployment to
+  `infrahub-enterprise` driver version 5 or `infrahub` version 6. The chart's
+  Prefect UI Ingress is removed and Styrmin builds its own. On a local vCluster
+  with the operator pass every 60 seconds, the Prefect UI host answered HTTP
+  404 for about 7 seconds and about 12 seconds (2 samples, `infrahub-enterprise`
+  from driver version 4 to 5). With the pass every 5 seconds, no request failed
+  (2 samples). The length depends on when the next operator pass falls, and it
+  was not measured on other systems or for `infrahub` version 6. See
+  [What was measured](./drivers/migrating-external-service-ingress.md#what-was-measured-when-a-running-infrahub-deployment-moves-to-the-new-driver-version).
+- Clear a service ingress override before you change a deployment to a driver
+  version that removes the service, declares it `internal`, or gives it kind `tcp`
+  or `udp`. Styrmin refuses
+  the change with `SERVICE_INGRESS_OVERRIDE_WOULD_BE_DROPPED` otherwise. See
+  [Change a deployment's driver version](./drivers/changing-driver-versions.md#stored-service-ingress-overrides).
 
 ### If you write application drivers
 
@@ -271,6 +307,11 @@ first release with the change.
 - Read `backup.velero.storage_location` as the name of the Velero object,
   `styrmin-bsl-<location id>`. It held the backup storage location's name
   before (v0.1.50).
+- Turn off the chart's Ingress for each service that you declare
+  `scope: external`. Styrmin builds the Ingress of an external service, so a
+  chart Ingress for it gives two Ingresses on the same host. A service with
+  `scope: internal` keeps the chart's Ingress. See
+  [Migrate a driver whose external service renders its own Ingress](./drivers/migrating-external-service-ingress.md).
 
 ### If you write scripts that use the API, the Python SDK or styrminctl
 
@@ -396,9 +437,6 @@ Some already have a written design or an open pull request, as noted.
 
 ### Writing and loading application drivers
 
-- Check the files of a driver and render its templates on your machine,
-  without a Styrmin server or a cluster. Tracked in
-  [opsmill/styrmin#23](https://github.com/opsmill/styrmin/issues/23).
 - Load a driver version from a Git tag or a commit, in addition to the tip
   of a branch. Tracked in
   [opsmill/styrmin#528](https://github.com/opsmill/styrmin/issues/528).

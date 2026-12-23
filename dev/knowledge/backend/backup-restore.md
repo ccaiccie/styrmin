@@ -105,7 +105,7 @@ These hooks used to run `sleep 5` and then load the dump once, which failed as a
 
 `mariadb_restore_hooks()` and `mongodb_restore_hooks()` now rerun the load every 2 s until it succeeds, and fail after `_DB_LOAD_DEADLINE_SECONDS` (120 s). A rerun is safe because `mariadb-dump` writes `DROP TABLE IF EXISTS` before each table and `mongorestore --drop` drops each collection before restoring it. A load that completes on the temporary server is kept, because the final server starts on the same data directory. Velero's log for a successful restore can therefore show failed attempts before the one that succeeded.
 
-`backend/tests/unit/services/backup/test_strategies.py::TestRetriedDatabaseLoad` runs the rendered scripts with fake clients. The race itself was reproduced against the bitnami images with the container limited to 0.08 CPU: the old hooks failed 3 of 3 runs (mariadb) and 1 of 3 runs (mongodb) with the errors from CI, and the new hooks restored the data in 5 of 5 runs each.
+`backend/tests/integration/services/backup/test_strategies.py::TestRetriedDatabaseLoad` runs the rendered scripts with fake clients. The race itself was reproduced against the bitnami images with the container limited to 0.08 CPU: the old hooks failed 3 of 3 runs (mariadb) and 1 of 3 runs (mongodb) with the errors from CI, and the new hooks restored the data in 5 of 5 runs each.
 
 The fence is covered at unit level only: `backend/tests/unit/services/backup/test_strategies.py` asserts the rendered script's fence, role filter, liveness bound, atomicity and retry. There is deliberately no E2E for the race — the one scenario with a live writer against a `kind: postgres` component is the enterprise backup/restore lifecycle, and probing Prefect's schema from it was judged too heavy for what it proved.
 
@@ -132,9 +132,11 @@ Both backups and restores follow the same lifecycle: `PENDING` -> `IN_PROGRESS` 
 
 ```python
 class Backup(StyrminModel, table=True):
-    name: str                     # Unique backup name
+    name: str                     # Unique per deployment (index ix_backup_deployment_id_name); default styrmin-<id>
+    description: str | None       # Optional, at most 2,000 characters
     status: BackupStatus          # PENDING, IN_PROGRESS, COMPLETED, FAILED
     instance_id: UUID             # FK to ApplicationInstance, indexed
+    deployment_id: UUID | None    # FK to Deployment; the instance's deployment, copied at creation; None only on rows of the previous release
     schedule_id: UUID | None      # FK to BackupSchedule (for scheduled backups)
     environment_backup_id: UUID | None  # FK to EnvironmentBackup (constituent membership), indexed
     started_at: datetime | None
@@ -145,6 +147,25 @@ class Backup(StyrminModel, table=True):
     metadata_: dict               # JSON: operation metadata (see below)
     restores: list[Restore]       # One-to-many relationship
 ```
+
+A backup's name is unique among all backups of its deployment, including the
+backups of the deployment's earlier instances, because the backup history
+lists them together (see `get_backups` below). The unique index
+`ix_backup_deployment_id_name` on `(deployment_id, name)` enforces this, and
+`Backup.deployment_id` exists only for that index: `create_backup` copies it
+from the instance, and the history query still joins through the instances
+([ADR-062](../../adr/0062-backup-history-derived-through-instances.md), update
+2026-11-30). Migration `a2a102e37495` copied it from
+`applicationinstance.deployment_id` for existing backups.
+
+The column is nullable for one release, because the previous release does not
+set it and its pod keeps creating backups during a rolling update
+([ADR-091](../../adr/0091-server-applies-migrations-at-start.md)). A backup
+without a deployment was therefore created by the previous release after the
+migration. Its Velero object has the backup's name, and the unique index does
+not cover it. `BackupRepository.get_by_deployment_and_name` finds it through its
+instance. The first rename sets its deployment and, for a custom name, stores
+the name of its Velero object in `metadata_`.
 
 `size_bytes` is the sum of `status.progress.totalBytes` over the backup's
 `Completed` PodVolumeBackups, listed with `VeleroClient.list_pod_volume_backups`
@@ -165,6 +186,7 @@ pass `StrawberryConfig(scalar_map=SCALAR_MAP)`.
 | Key | Written by | Meaning |
 |-----|-----------|---------|
 | `timeout` | `create_backup` | Velero polling timeout in seconds (default 3600). |
+| `velero_backup_name` | migration `a2a102e37495`, once; `update_backup`, on the first rename of a backup without a deployment | Only on backups that an earlier version created with a custom name: the name of their existing Velero `Backup` object. `velero_backup_name(backup)` in `services/backup/metadata.py` returns it. When it is absent, the function returns the backup's name for a backup without a deployment, else `styrmin-<backup id>`; the backup and restore flows use that function, never `Backup.name` (#39, ADR-073). |
 | `ttl` | `execute_backup_workflow`, before the Velero object is built | The resolved retention applied to this backup, e.g. `"2160h"`. |
 | `ttl_source` | same | Which scope supplied it — `deployment`, `environment`, `cluster`, or `default`. |
 | `expires_at` | `execute_backup_workflow`, on a terminal Velero phase | Velero's own `status.expiration` ISO timestamp. Absent when Velero reported none. |
@@ -172,7 +194,8 @@ pass `StrawberryConfig(scalar_map=SCALAR_MAP)`.
 Because the column is plain `JSON` with no change tracking, writes MUST
 **reassign** the dict (`backup.metadata_ = {**(backup.metadata_ or {}), **updates}`)
 — in-place mutation is not flushed. `update_backup_status(metadata_updates=...)`
-is the only supported writer and merges this way, so pre-existing keys survive.
+and `update_backup` (for `velero_backup_name` only) are the supported writers at
+runtime, and both merge this way, so pre-existing keys survive.
 
 ### Restore
 
@@ -224,7 +247,8 @@ class BackupSchedule(StyrminModel, table=True):
 | Function | Description |
 |----------|-------------|
 | `resolve_backup_target(instance_id, uow)` | Walk instance → deployment (namespace) and instance → driver version → backup-enabled component configs, returning a `BackupTarget(deployment_id, target_namespace, component_configs)`. Best-effort: any failure degrades to `BackupTarget(None, "", None)` — a hookless backup — and logs a warning. Shared by the `createBackup` mutation and the environment fan-out so both build identical constituents (FR-014) |
-| `create_backup(instance_id, uow, ...)` | Create on-demand backup with component configs. `environment_backup_id` links it as an environment-backup constituent. The row id is generated up front so the unique auto-generated name is final before the `INSERT` |
+| `create_backup(instance_id, uow, ...)` | Create on-demand backup with component configs. Raises `InstanceNotFoundError` (`NOT_FOUND`) for an unknown instance, and stores the instance's `deployment_id` on the backup. Raises `BackupNameAlreadyExistsError` (`ALREADY_EXISTS`, `existing_backup_id`) when another backup of the same deployment has the name (`BackupRepository.get_by_deployment_and_name`). `environment_backup_id` links it as an environment-backup constituent. The row id is generated up front so the unique auto-generated name is final before the `INSERT` |
+| `update_backup(backup_id, uow, name=None, description=None)` | Rename a backup or change its description, in any status. `None` leaves a field unchanged; an empty description clears it. Raises `BackupNameAlreadyExistsError` (`ALREADY_EXISTS`, `existing_backup_id`) when another backup of the same deployment, of any of its instances, has the name. A write that loses a race on `ix_backup_deployment_id_name` gets the same error. Touches no Kubernetes object |
 | `get_backup(backup_id, uow)` | Get backup by ID |
 | `get_backups(uow, *, deployment_id=None, instance_id=None, status=None)` | List backups, newest first (`created_on` descending, then `id` descending, so `restore --last` picks the same backup on a tie). Exactly one of `deployment_id` or `instance_id` is required; both or neither raise `AmbiguousIdentifierError` (`VALIDATION_ERROR`) before the unit of work opens. `deployment_id` returns the deployment's backup history: the backups of every instance the deployment has had, found by joining `Backup.instance_id` to `ApplicationInstance.deployment_id` (`BackupRepository.get_by_deployment_id`, which also joins `Deployment` and lists nothing for an internal deployment, as `deployment(deploymentId:)` hides it; an unknown id lists nothing), so backups stay listed after an upgrade, a config edit or an environment config change gives the deployment a new active instance, and after the deployment is deleted. `instance_id` returns that one instance's backups (`get_by_instance_id`). See [issue #304](https://github.com/opsmill/styrmin/issues/304) and [ADR-062](../../adr/0062-backup-history-derived-through-instances.md). The history query reads through indexes: the index of `uq_applicationinstance_deployment_sequence` leads with `applicationinstance.deployment_id`, which the query filters on, and `ix_backup_instance_id` serves the join to `backup` ([issue #427](https://github.com/opsmill/styrmin/issues/427)). <!-- Extracted from specs/011-deployment-backup-history on 2026-10-10 --> |
 | `delete_backup(backup_id, uow)` | Delete backup (cascades to restores) |
@@ -533,7 +557,7 @@ The backup history (`get_backups(deployment_id=...)`) lists backups of instances
 The clients, not the server, warn before such a restore:
 
 - The Restore dialog on the Backups tab (`DeploymentDetailPage.tsx`) shows both application versions and a warning when the backup's instance is not the active instance or its application version differs.
-- `styrminctl backups restore --last` picks the newest completed backup in the history whose expiry date has not passed, and prints how many expired backups it skipped. For a backup of an earlier instance or of another version it prints both versions and asks for confirmation; `--yes` skips the question, and without a terminal the command refuses unless `--yes` is passed. It refuses a deleted deployment before it asks.
+- `styrminctl backups restore --last` picks the newest completed backup in the history whose expiry date has not passed, and prints how many expired backups it skipped. It then prints the name, id, application version and description of the backup it picked, so that the operator can check it before the restore starts or the question is asked ([issue #39](https://github.com/opsmill/styrmin/issues/39)). For a backup of an earlier instance or of another version it prints both versions and asks for confirmation; `--yes` skips the question, and without a terminal the command refuses unless `--yes` is passed. It refuses a deleted deployment before it asks.
 - The Backups tab marks a backup whose expiry date has passed as expired and disables its restore, because Velero deletes a backup when it expires.
 
 Design rationale: [ADR-063](../../adr/0063-restore-of-earlier-instance-backup.md), amended by [ADR-087](../../adr/0087-restore-of-earlier-instance-backup-activates-that-instance.md).
@@ -1438,7 +1462,9 @@ busy source is reported first:
    deployment that the plan leaves off the record, or
    `no deployment of the source environment has this name`. The message lists the same
    deployments, reasons and paths, then the three ways to fix the request
-   (`UnclonedDeploymentReferenceError.fixes`), because the SDK shows only the message. A
+   (`UnclonedDeploymentReferenceError.fixes`), because `styrminctl` shows only the message. A
+   program that uses the Python SDK reads the entries in
+   `OperationFailedError.extensions["deployments"]`. A
    malformed `deployment_id` in a driver version's component definitions raises
    `UnresolvableAffinityReferenceError` with the term's path (`parse_deployment_id`).
 
@@ -1721,7 +1747,7 @@ Backups and restores track status at the component level. The overall status is 
 ### Builders (`agent/service/kubernetes/resources/builders/backup.py`)
 
 - `build_velero_backup()` — Creates Velero Backup CRD spec with labels, hooks, and TTL. `ttl` is a **required** parameter (as it is on the `VeleroBackup` dataclass in `agent/service/kubernetes/velero/resources.py`): neither layer carries a fallback literal, so `services/backup/ttl.py` stays the single home of the default
-- `build_velero_restore()` — Creates Velero Restore CRD spec with namespace mapping and hooks. When the source and target namespaces differ (a cross-target restore), it:
+- `build_velero_restore()` — Creates Velero Restore CRD spec with namespace mapping and hooks. Every Restore carries the label `styrmin.io/restore-id` with the id of its Restore record, which `execute_restore_workflow` passes as `restore_id` ([ADR-073](../../adr/0073-kubernetes-objects-named-and-found-by-record-id.md)). When the source and target namespaces differ (a cross-target restore), it:
   - sets `namespaceMapping` from the source namespace to the target namespace;
   - adds `CROSS_TARGET_EXCLUDED_RESOURCES` (the Flux HelmRelease) to the excluded resources;
   - sets `labelSelector` to `CROSS_TARGET_LABEL_SELECTOR`, which leaves out the service aliases (`styrmin.io/service-alias` `NotIn` `["true"]`), because they point to the source's namespaces ([#530](https://github.com/opsmill/styrmin/issues/530));

@@ -884,6 +884,30 @@ async def test_apply_returns_a_failed_outcome_when_the_server_rejects_the_manife
     assert outcome.error_code == "COMPONENT_CONTAINER_NOT_DECLARED"
 
 
+async def test_apply_failed_outcome_gives_the_extensions_of_the_server_error(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    """A refused affinity term gives the term's ``path`` in ``error_extensions`` (#522)."""
+    path = "deployment.config.scheduling.pod_affinity.preferred[0].term"
+    message = f"Affinity term at {path} names deployment 'peer', which is not a deployment of environment 'prod'."
+    extensions = {"code": "VALIDATION_ERROR", "deployment_name": "peer", "path": path}
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _existing_deployment_response(version="1.0.0"),
+        {"data": None, "errors": [{"message": message, "extensions": extensions}]},
+    ]
+    term = {"topologyKey": "kubernetes.io/hostname", "deploymentRef": {"deploymentName": "peer"}}
+
+    outcome = await client.deployments.apply(
+        _resolved_manifest(config={"scheduling": {"podAffinity": {"preferred": [{"weight": 100, "term": term}]}}})
+    )
+
+    assert outcome.action == "failed"
+    assert outcome.failure_reason == message
+    assert outcome.error_code == "VALIDATION_ERROR"
+    assert outcome.error_extensions == extensions
+
+
 async def test_apply_lists_components_whose_overrides_the_driver_version_cannot_apply(
     client: StyrminClient, mock_transport: AsyncMock
 ) -> None:
@@ -1029,6 +1053,240 @@ async def test_apply_create_sends_component_replicas(client: StyrminClient, mock
     assert deploy_vars["config"] == {"components": [{"name": "task-worker", "replicas": 4}]}
 
 
+_SERVICES_MANIFEST = """\
+apiVersion: styrmin/v1
+kind: Deployment
+metadata:
+  name: my-app
+spec:
+  driver: my-app
+  version: "1.0.0"
+  environment: prod
+  config:
+    services:
+      - name: task-manager
+        ingress_class: tailscale
+        fqdn_suffix: tailnet.example.ts.net
+      - name: api
+        ingressClass: other-class
+"""
+
+_SERVICES_INPUT = [
+    {"name": "task-manager", "ingressClass": "tailscale", "fqdnSuffix": "tailnet.example.ts.net"},
+    {"name": "api", "ingressClass": "other-class"},
+]
+
+
+async def test_apply_files_update_sends_the_service_ingress_overrides(
+    client: StyrminClient, mock_transport: AsyncMock, tmp_path: Path
+) -> None:
+    """``config.services`` in a YAML manifest reaches ``updateDeploymentVersion(input:)`` with both
+    spellings of a key, and is not dropped like an unknown key (#598)."""
+    manifest_path = tmp_path / "app.yaml"
+    manifest_path.write_text(_SERVICES_MANIFEST, encoding="utf-8")
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _existing_deployment_response(version="1.0.0"),
+        _update_version_response(),
+    ]
+
+    [outcome] = await client.deployments.apply_files([manifest_path])
+
+    assert outcome.action == "updated"
+    version_vars = mock_transport.execute.call_args_list[2].args[1]
+    assert version_vars["input"] == {"services": _SERVICES_INPUT}
+
+
+async def test_apply_files_create_sends_the_service_ingress_overrides(
+    client: StyrminClient, mock_transport: AsyncMock, tmp_path: Path
+) -> None:
+    manifest_path = tmp_path / "app.yaml"
+    manifest_path.write_text(_SERVICES_MANIFEST, encoding="utf-8")
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _missing_deployment_response(),
+        _deploy_response(),
+    ]
+
+    [outcome] = await client.deployments.apply_files([manifest_path])
+
+    assert outcome.action == "created"
+    deploy_vars = mock_transport.execute.call_args_list[2].args[1]
+    assert deploy_vars["config"] == {"services": _SERVICES_INPUT}
+
+
+async def test_apply_files_sends_no_services_when_the_manifest_has_none(
+    client: StyrminClient, mock_transport: AsyncMock, tmp_path: Path
+) -> None:
+    """A manifest with other config fields and no ``services`` sends none, which clears the stored
+    overrides (full replacement)."""
+    manifest_path = tmp_path / "app.yaml"
+    manifest_path.write_text(
+        _SERVICES_MANIFEST.split("    services:", maxsplit=1)[0] + "    ip_whitelist: []\n", encoding="utf-8"
+    )
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _existing_deployment_response(version="1.0.0"),
+        _update_version_response(),
+    ]
+
+    await client.deployments.apply_files([manifest_path])
+
+    version_vars = mock_transport.execute.call_args_list[2].args[1]
+    assert version_vars["input"] == {"ipWhitelist": []}
+
+
+_SEMAPHORE_EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "deployments" / "semaphore.yml"
+
+
+async def test_apply_create_sends_service_name_overrides(client: StyrminClient, mock_transport: AsyncMock) -> None:
+    """``spec.config.service_name_overrides`` reaches the ``deploy`` mutation as its own argument.
+
+    Without it a second ``generic-app`` in one environment is refused (``Service name 'app'
+    already exists``), because the typed config has no such field and the key was dropped.
+    """
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _missing_deployment_response(),
+        _deploy_response(),
+    ]
+
+    outcome = await client.deployments.apply(
+        _resolved_manifest(
+            config={
+                "service_name_overrides": [{"driver_service_name": "app", "override_name": "batfish"}],
+                "envVars": [{"name": "MY_ENV", "value": "value01"}],
+            }
+        )
+    )
+
+    assert outcome.action == "created"
+    deploy_vars = mock_transport.execute.call_args_list[2].args[1]
+    assert deploy_vars["serviceNameOverrides"] == [{"driverServiceName": "app", "overrideName": "batfish"}]
+    # The other config fields still go through the typed config, without the overrides.
+    assert deploy_vars["config"] == {"envVars": [{"name": "MY_ENV", "value": "value01"}]}
+
+
+async def test_apply_create_accepts_camel_case_service_name_overrides(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _missing_deployment_response(),
+        _deploy_response(),
+    ]
+
+    await client.deployments.apply(
+        _resolved_manifest(
+            config={"serviceNameOverrides": [{"driverServiceName": "app", "overrideName": "batfish"}]},
+        )
+    )
+
+    deploy_vars = mock_transport.execute.call_args_list[2].args[1]
+    assert deploy_vars["serviceNameOverrides"] == [{"driverServiceName": "app", "overrideName": "batfish"}]
+    # A config that holds only the overrides sends no typed config.
+    assert "config" not in deploy_vars
+
+
+async def test_apply_create_without_service_name_overrides_sends_none(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _missing_deployment_response(),
+        _deploy_response(),
+    ]
+
+    await client.deployments.apply(_resolved_manifest(config={"envVars": [{"name": "MY_ENV", "value": "value01"}]}))
+
+    assert "serviceNameOverrides" not in mock_transport.execute.call_args_list[2].args[1]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "app=batfish",
+        {"driver_service_name": "app", "override_name": "batfish"},
+        [{"driver_service_name": "app"}],
+        ["app"],
+    ],
+)
+async def test_apply_create_refuses_a_malformed_service_name_override(
+    client: StyrminClient, mock_transport: AsyncMock, value: object
+) -> None:
+    """A malformed value fails before any mutation, like the other config fields."""
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _missing_deployment_response(),
+    ]
+
+    with pytest.raises(ManifestValidationError, match="service_name_overrides"):
+        await client.deployments.apply(_resolved_manifest(config={"service_name_overrides": value}))
+
+    assert not any(op.startswith("mutation") for op in _operation_names(mock_transport))
+
+
+async def test_apply_create_treats_a_null_service_name_overrides_as_unset(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    """A key with no value, such as a list whose entries are all commented out, sets nothing.
+
+    It created fine before overrides were read, and the update path already accepts it.
+    """
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _missing_deployment_response(),
+        _deploy_response(),
+    ]
+
+    outcome = await client.deployments.apply(_resolved_manifest(config={"service_name_overrides": None}))
+
+    assert outcome.action == "created"
+    deploy_vars = mock_transport.execute.call_args_list[2].args[1]
+    assert "serviceNameOverrides" not in deploy_vars
+    assert "config" not in deploy_vars
+
+
+@pytest.mark.parametrize("path", ["create", "update"])
+async def test_apply_refuses_both_spellings_of_service_name_overrides(
+    client: StyrminClient, mock_transport: AsyncMock, path: str
+) -> None:
+    """Both spellings at once are ambiguous, and create and update must refuse them alike."""
+    existing = _missing_deployment_response() if path == "create" else _existing_deployment_response(version="1.0.0")
+    mock_transport.execute.side_effect = [_list_environments_response(), existing]
+
+    with pytest.raises(ManifestValidationError, match="both service_name_overrides and serviceNameOverrides"):
+        await client.deployments.apply(
+            _resolved_manifest(
+                config={
+                    "service_name_overrides": [{"driver_service_name": "app", "override_name": "b"}],
+                    "serviceNameOverrides": [{"driverServiceName": "app", "overrideName": "c"}],
+                }
+            )
+        )
+
+    assert not any(op.startswith("mutation") for op in _operation_names(mock_transport))
+
+
+async def test_apply_update_sends_service_name_overrides(client: StyrminClient, mock_transport: AsyncMock) -> None:
+    """The update path already carried the overrides, since its input model has the field. This pins it."""
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _existing_deployment_response(version="1.0.0"),
+        _update_version_response(),
+    ]
+
+    outcome = await client.deployments.apply(
+        _resolved_manifest(
+            config={"service_name_overrides": [{"driver_service_name": "app", "override_name": "batfish"}]},
+        )
+    )
+
+    assert outcome.action == "updated"
+    version_vars = mock_transport.execute.call_args_list[2].args[1]
+    assert version_vars["input"] == {"serviceNameOverrides": [{"driverServiceName": "app", "overrideName": "batfish"}]}
+
+
 _REPLICAS_MANIFEST = """\
 apiVersion: styrmin/v1
 kind: Deployment
@@ -1066,6 +1324,23 @@ async def test_apply_files_sends_manifest_replicas_and_omits_a_cleared_one(
     assert outcome.inapplicable_overrides == {}
     version_vars = mock_transport.execute.call_args_list[2].args[1]
     assert version_vars["input"] == {"components": [{"name": "task-worker", "replicas": 4}, {"name": "server"}]}
+
+
+async def test_apply_files_creates_from_the_documented_example_with_its_service_name_override(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    """``examples/deployments/semaphore.yml`` is the manifest the docs show: its override must reach ``deploy``."""
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _missing_deployment_response(),
+        _deploy_response(),
+    ]
+
+    [outcome] = await client.deployments.apply_files([_SEMAPHORE_EXAMPLE], overrides=ApplyOverrides(environment="prod"))
+
+    assert outcome.action == "created"
+    deploy_vars = mock_transport.execute.call_args_list[2].args[1]
+    assert deploy_vars["serviceNameOverrides"] == [{"driverServiceName": "semaphore", "overrideName": "ansible"}]
 
 
 async def test_apply_skips_the_applicability_read_when_no_block_sets_an_override(
@@ -1466,6 +1741,25 @@ async def test_apply_files_per_apply_exception_becomes_failed_outcome(
     assert outcomes[1].failure_reason is not None
     assert outcomes[1].failure_reason.startswith(f"manifest {b}: ")
     assert "driver mismatch boom" in outcomes[1].failure_reason
+    assert outcomes[1].error_code is None
+    assert outcomes[1].error_extensions == {}
+
+
+async def test_apply_files_server_error_gives_its_extensions(
+    client: StyrminClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server error that ``apply()`` raises, such as a refused new deployment, gives its
+    code and all its extensions in the failed outcome (#522)."""
+    a = _write_manifest(tmp_path / "a.yaml", name="a")
+    extensions = {"code": "VALIDATION_ERROR", "deployment_name": "peer", "path": "deployment.config.scheduling"}
+    apply_mock = AsyncMock(side_effect=[OperationFailedError("refused", "VALIDATION_ERROR", extensions)])
+    monkeypatch.setattr(client.deployments, "apply", apply_mock)
+
+    [outcome] = await client.deployments.apply_files([a])
+
+    assert outcome.action == "failed"
+    assert outcome.error_code == "VALIDATION_ERROR"
+    assert outcome.error_extensions == extensions
 
 
 async def test_apply_files_empty_directory_raises_apply_error(client: StyrminClient, tmp_path: Path) -> None:
@@ -2308,6 +2602,98 @@ async def test_apply_create_reports_no_pinned_components(client: StyrminClient, 
 
 
 # ---------------------------------------------------------------------------
+# apply: stored service ingress overrides that the manifest drops (#598, I3)
+# ---------------------------------------------------------------------------
+
+STORED_SERVICE_OVERRIDES: dict[str, Any] = {
+    "services": {
+        "web": {"ingress_class": "tailscale", "fqdn_suffix": None},
+        "task-manager": {"ingress_class": None, "fqdn_suffix": "tailnet.example.ts.net"},
+        "empty": {"ingress_class": None, "fqdn_suffix": None},
+    },
+    "ip_whitelist": ["10.0.0.0/8"],
+}
+
+
+async def test_apply_config_without_services_reports_the_dropped_service_overrides(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    """A manifest with config keys and no ``services`` replaces the stored config, so it clears the overrides."""
+    mock_transport.execute.side_effect = _apply_update_side_effect(
+        existing_version="1.0.0", stored_config=STORED_SERVICE_OVERRIDES
+    )
+
+    outcome = await client.deployments.apply(
+        _resolved_manifest(version="1.0.0", config={"ip_whitelist": ["10.0.0.0/8"]})
+    )
+
+    assert outcome.action == "updated"
+    # Sorted; a stored block with neither field is no override, so "empty" is not named.
+    assert outcome.dropped_service_overrides == ["task-manager", "web"]
+
+
+async def test_apply_config_with_services_reports_no_dropped_service_overrides(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    mock_transport.execute.side_effect = _apply_update_side_effect(
+        existing_version="1.0.0", stored_config=STORED_SERVICE_OVERRIDES
+    )
+
+    outcome = await client.deployments.apply(
+        _resolved_manifest(
+            version="1.0.0",
+            config={"ip_whitelist": ["10.0.0.0/8"], "services": [{"name": "web", "ingressClass": "traefik"}]},
+        )
+    )
+
+    assert outcome.action == "updated"
+    assert outcome.dropped_service_overrides == []
+
+
+async def test_apply_explicit_empty_services_reports_no_dropped_service_overrides(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    """``services: []`` is the documented way to clear the overrides: the author asked for it."""
+    mock_transport.execute.side_effect = _apply_update_side_effect(
+        existing_version="1.0.0", stored_config=STORED_SERVICE_OVERRIDES
+    )
+
+    outcome = await client.deployments.apply(_resolved_manifest(version="1.0.0", config={"services": []}))
+
+    assert outcome.action == "updated"
+    assert outcome.dropped_service_overrides == []
+
+
+async def test_apply_without_config_keeps_the_stored_config_and_reports_nothing(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    """No config key: the backend keeps the stored config, parameters merge, so no override is dropped."""
+    mock_transport.execute.side_effect = _apply_update_side_effect(
+        existing_version="1.0.0", stored_config=STORED_SERVICE_OVERRIDES
+    )
+
+    outcome = await client.deployments.apply(_resolved_manifest(version="1.0.0", parameters={"replicas": 2}))
+
+    assert outcome.action == "updated"
+    assert outcome.dropped_service_overrides == []
+
+
+async def test_apply_config_without_services_reports_nothing_when_none_is_stored(
+    client: StyrminClient, mock_transport: AsyncMock
+) -> None:
+    mock_transport.execute.side_effect = _apply_update_side_effect(
+        existing_version="1.0.0", stored_config={"ip_whitelist": ["10.0.0.0/8"], "services": None}
+    )
+
+    outcome = await client.deployments.apply(
+        _resolved_manifest(version="1.0.0", config={"ip_whitelist": ["192.168.0.0/16"]})
+    )
+
+    assert outcome.action == "updated"
+    assert outcome.dropped_service_overrides == []
+
+
+# ---------------------------------------------------------------------------
 # list (deployments-by-environment; backs the styrminctl deployment lookup)
 # ---------------------------------------------------------------------------
 
@@ -2407,6 +2793,109 @@ async def test_apply_rejects_a_replica_count_that_is_not_a_whole_number(
         )
 
 
+_BAD_SERVICE_ROWS = [
+    pytest.param(
+        [{"name": "task-manager", "fqdn_sufix": "x.io"}],
+        r"services\['task-manager'\] has an unknown key 'fqdn_sufix'",
+        id="misspelled-key",
+    ),
+    pytest.param(
+        [{"name": "task-manager", "ingress_class": "tailscale", "port": 80}],
+        r"services\['task-manager'\] has an unknown key 'port'",
+        id="unknown-key-beside-a-valid-one",
+    ),
+    pytest.param(
+        [{"name": "task-manager"}],
+        r"services\['task-manager'\] sets no ingress_class, fqdn_suffix or tls",
+        id="name-only",
+    ),
+    pytest.param(
+        [{"name": "task-manager", "ingress_class": None, "fqdn_suffix": None}],
+        r"services\['task-manager'\] sets no ingress_class, fqdn_suffix or tls",
+        id="both-null",
+    ),
+    pytest.param(["task-manager"], r"services\[0\] must be a mapping", id="row-is-not-a-mapping"),
+    pytest.param([{"ingress_class": "tailscale"}], r"services\[0\] has no name", id="no-name"),
+    pytest.param([{"name": "", "ingress_class": "tailscale"}], r"services\[0\] has no name", id="empty-name"),
+    pytest.param({"task-manager": {"ingress_class": "x"}}, r"services must be a list of rows", id="not-a-list"),
+]
+
+
+@pytest.mark.parametrize(("rows", "message"), _BAD_SERVICE_ROWS)
+async def test_apply_create_rejects_a_service_row_that_the_server_would_ignore(
+    client: StyrminClient, mock_transport: AsyncMock, rows: object, message: str
+) -> None:
+    """The generated input ignores an unknown key, so ``apply`` would succeed and store nothing (review F5)."""
+    mock_transport.execute.side_effect = [_list_environments_response(), _missing_deployment_response()]
+
+    with pytest.raises(ManifestValidationError, match=message):
+        await client.deployments.apply(_resolved_manifest(config={"services": rows}))
+
+    assert mock_transport.execute.await_count == 2  # no mutation was sent
+
+
+@pytest.mark.parametrize(("rows", "message"), _BAD_SERVICE_ROWS)
+async def test_apply_update_rejects_a_service_row_that_the_server_would_ignore(
+    client: StyrminClient, mock_transport: AsyncMock, rows: object, message: str
+) -> None:
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _existing_deployment_response(version="1.0.0"),
+    ]
+
+    with pytest.raises(ManifestValidationError, match=message):
+        await client.deployments.apply(_resolved_manifest(config={"services": rows}))
+
+    assert mock_transport.execute.await_count == 2  # no mutation was sent
+
+
+async def test_apply_files_reports_the_misspelled_service_key_as_a_failed_outcome(
+    client: StyrminClient, mock_transport: AsyncMock, tmp_path: Path
+) -> None:
+    """``styrminctl deployments apply`` prints the ``failure_reason`` of a failed outcome and exits 1."""
+    manifest_path = tmp_path / "app.yaml"
+    manifest_path.write_text(
+        _SERVICES_MANIFEST.split("    services:", maxsplit=1)[0]
+        + "    services:\n      - name: task-manager\n        fqdn_sufix: x.io\n",
+        encoding="utf-8",
+    )
+    mock_transport.execute.side_effect = [_list_environments_response(), _missing_deployment_response()]
+
+    [outcome] = await client.deployments.apply_files([manifest_path])
+
+    assert outcome.action == "failed"
+    assert outcome.failure_reason is not None
+    assert "services['task-manager'] has an unknown key 'fqdn_sufix'" in outcome.failure_reason
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"name": "web", "ingress_class": "tailscale"},
+        {"name": "web", "ingressClass": "tailscale"},
+        {"name": "web", "fqdn_suffix": "tailnet.example.ts.net"},
+        {"name": "web", "fqdnSuffix": "tailnet.example.ts.net", "ingress_class": "x"},
+        {"name": "web", "tls": True},
+        {"name": "web", "tls": False},
+    ],
+)
+async def test_apply_accepts_the_documented_service_row_keys(
+    client: StyrminClient, mock_transport: AsyncMock, row: dict[str, Any]
+) -> None:
+    mock_transport.execute.side_effect = [
+        _list_environments_response(),
+        _existing_deployment_response(version="1.0.0"),
+        _update_version_response(),
+    ]
+
+    outcome = await client.deployments.apply(_resolved_manifest(config={"services": [row]}))
+
+    assert outcome.action == "updated"
+    if "tls" in row:
+        sent_services = mock_transport.execute.call_args.args[1]["input"]["services"]
+        assert sent_services == [row]
+
+
 _STORED_COMPONENTS = {
     "server": {"env_vars": {"A": "1"}, "image": "registry.example/acme/app:1.0", "replicas": 2},
     "worker": {"command": ["run"], "args": ["--fast"]},
@@ -2429,6 +2918,48 @@ async def _scale(
     await client.deployments.scale("dep-1", component, replicas)
     sent: UpdateDeploymentInput = update.call_args.kwargs["input"]
     return sent
+
+
+async def test_scale_resends_the_stored_service_ingress_overrides(
+    client: StyrminClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``updateDeployment`` replaces the whole stored config, so ``scale`` resends ``services`` (#598)."""
+    deployment = type(
+        "Deployment",
+        (),
+        {
+            "config": {
+                "components": _STORED_COMPONENTS,
+                "services": {
+                    "task-manager": {
+                        "ingress_class": "tailscale",
+                        "fqdn_suffix": "tailnet.example.ts.net",
+                        "tls": True,
+                    },
+                    "api": {"ingress_class": "other-class"},
+                },
+            }
+        },
+    )()
+    update = AsyncMock(return_value=None)
+    monkeypatch.setattr(client.deployments, "get", AsyncMock(return_value=deployment))
+    monkeypatch.setattr(client.deployments, "update", update)
+
+    await client.deployments.scale("dep-1", "server", 5)
+
+    sent: UpdateDeploymentInput = update.call_args.kwargs["input"]
+    assert sent.model_dump(by_alias=True, exclude_none=True)["services"] == [
+        {"name": "task-manager", "ingressClass": "tailscale", "fqdnSuffix": "tailnet.example.ts.net", "tls": True},
+        {"name": "api", "ingressClass": "other-class"},
+    ]
+
+
+async def test_scale_sends_no_services_when_none_is_stored(
+    client: StyrminClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent = await _scale(client, monkeypatch, "server", 5)
+
+    assert sent.services is None
 
 
 async def test_scale_changes_only_the_count(client: StyrminClient, monkeypatch: pytest.MonkeyPatch) -> None:

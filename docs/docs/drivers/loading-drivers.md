@@ -112,6 +112,13 @@ A driver without actions loads from any path.
   Action upgrade of the driver loaded from '/srv/drivers/my-app' is refused: its location helpers.py::upgrade is not in actions.py. Before an action of a driver loaded from a local directory runs, Styrmin checks only the driver specification, the values template and actions.py, so the code of another file could change without the check noticing. Move the function to actions.py, set the location to actions.py::upgrade, and load the driver again.
   ```
 
+- The path has no `actions.py`. A driver without actions needs no
+  `actions.py` at all, but one that declares actions must ship it:
+
+  ```text
+  The driver specification file could not be found: [Errno 2] No such file or directory: '/srv/drivers/my-app/actions.py'
+  ```
+
 #### Check of the driver files before an action runs
 
 Before an action of a driver loaded from a local directory runs, Styrmin
@@ -238,8 +245,12 @@ Each load of a driver that declares actions, from git or from a local
 directory, registers the actions whose hook and mode have no registered
 flow, even when the load returns an existing driver version. Styrmin
 finds missing flows with the same lookup that hooks use, and does not
-change a flow that hooks already find. A load with nothing to register
-makes no change in Prefect.
+change a flow that hooks already find, with one exception: for a driver
+loaded from git, the load registers again each action whose flow does
+not match the driver token, so that the action clones the repository with
+the token when one is set, and without credentials when none is set (see
+[Private repositories](#private-repositories)). A load with nothing to
+register makes no change in Prefect.
 
 #### When an action's check fails during an upgrade
 
@@ -337,7 +348,8 @@ async with StyrminClient(server_address="https://styrmin.example") as client:
 ```
 
 A refused or failed load raises `OperationFailedError` with the server's
-message. A load with a driver directory needs a Styrmin server that
+message and the error's `extensions`; see
+[Python SDK errors](../reference/python-sdk-errors.md). A load with a driver directory needs a Styrmin server that
 accepts the `driverDirectory` argument; an older server makes the SDK
 raise `IncompatibleServerError`, and `styrminctl` prints it as an error.
 A load without a driver directory works against older servers too.
@@ -445,6 +457,15 @@ Messages show every URL without the user info that follows `scheme://`,
 such as `user:token@`. An address without a scheme, such as
 `git@github.com:your-org/styrmin-drivers.git`, keeps its `git@`.
 
+After these checks, Styrmin reads the driver specification. When it
+declares actions but the driver directory has no `actions.py`, the load
+is refused with the same message as a local-directory load with the
+same gap, naming the path in the temporary clone:
+
+```text
+The driver specification file could not be found: [Errno 2] No such file or directory: '/tmp/.../drivers/infrahub/actions.py'
+```
+
 #### Actions run from the driver directory
 
 Each action of a driver version loaded from a driver directory runs with
@@ -524,6 +545,15 @@ usually set with Helm values (`styrmin.agentSource.repository` and
 
 Then `uv run styrminctl drivers load-version` works with the private
 repository without extra options, because the server holds the token.
+
+A public repository needs no token. When `STYRMIN_DRIVER_TOKEN` is empty,
+the default of the Helm chart, Styrmin loads the driver and the agent
+clones the repository for each driver action without credentials.
+
+When you set the token or remove it after a driver with actions was
+loaded, load that driver again. The load registers its actions again, so
+that they clone the repository with the token or without credentials.
+Until then, its actions clone the repository with the previous setting.
 
 ### After loading
 

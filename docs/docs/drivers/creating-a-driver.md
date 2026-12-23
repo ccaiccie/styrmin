@@ -195,11 +195,21 @@ Notes:
 
 - **`metadata.name`** is the name users see. If you change it later,
   you must re-create every deployment that uses the old name.
-- **`supported_versions`** is a [PEP 440 / semver
-  specifier](https://semver.org/) of the application versions this
-  driver supports. Styrmin refuses to deploy an application version
-  outside this range, so a user cannot select a version that you have
-  not tested.
+- **`supported_versions`** is a [PEP 440 version
+  specifier](https://peps.python.org/pep-0440/#version-specifiers) of
+  the application versions this driver supports. Styrmin refuses to
+  deploy an application version outside this range, so a user cannot
+  select a version that you have not tested.
+  - Styrmin reads the application version of a deployment as a PEP 440
+    version, such as `1.6.0`, `1.6.0rc1` or `2026.8.5`. It refuses a
+    version in another format, such as `latest`, a commit hash or
+    `1.2.3-ls45`, and the same applies to `default_version`.
+  - A pre-release such as `1.6.0rc1` is outside a range unless the range
+    names a pre-release. For example, `>=1.5,<2.0` excludes `1.6.0rc1`,
+    and `>=1.6.0rc0,<2.0` includes it.
+  - If the application uses image tags in another format, let the user
+    set the tag in a driver parameter. The [generic-app
+    driver](./generic-app.md) does this with `image_tag`.
 - **`helm.main.location`** is a chart location that the Styrmin server
   can pass to Helm: an OCI URL (`oci://registry.example.com/charts/foo`),
   an HTTP repository URL, or a relative path in a chart directory of
@@ -500,28 +510,63 @@ See [The context](./context.md) for all available fields.
 ### Step 6: Declare services
 
 If the application accepts network connections, declare each service
-under `spec.services`. Styrmin generates a hostname for each external
-service, and the ingress controller routes traffic to it:
+under `spec.services`. The `scope` of a service determines whether Styrmin
+builds an Ingress for it:
 
 ```yaml
 spec:
   services:
     - name: my-app
-      kind: http             # http | https | tcp
-      scope: internal        # internal | external
+      kind: http             # http | https | tcp | udp
+      scope: external        # internal | external
       port: 8000
       component: server      # which component this service belongs to
 ```
 
 Notes:
 
-- **`scope: external`** turns on hostname generation for the service,
-  and the application becomes reachable through the environment's
-  ingress. With `internal`, the service is reachable only inside the
-  cluster.
-- **The hostname** of an external service has the form
-  `<service-name>-<deployment-id>.<fqdn-suffix>`, and the template reads
-  it from `{{ services['<service-name>'].primary_fqdn }}`.
+- **`scope: external`** means that Styrmin builds the Ingress of the
+  service. For each service with this scope and `kind` `http` or `https`,
+  Styrmin builds one Ingress named `styrmin-svc-<service name>` in the
+  deployment's namespace. Its backend is the ClusterIP Service that Styrmin
+  creates for the service, on the declared port. A service with `kind`
+  `tcp` or `udp` gets no Ingress, because an Ingress cannot route it, even
+  when it declares `scope: external`.
+- **A chart must not render its own Ingress for an external service.**
+  Styrmin does not render the chart to check, so a chart Ingress for an
+  external service gives the service two Ingresses on the same host. Make
+  sure `values.j2.yml` does not enable the chart's Ingress, and set it to off
+  if the chart enables it by default. To move an existing driver,
+  follow
+  [Migrate a driver whose external service renders its own Ingress](./migrating-external-service-ingress.md).
+- **`scope: internal`** means that Styrmin builds no Ingress for the
+  service. The service is reachable only inside the cluster. If the chart
+  renders an Ingress, the chart keeps it, and Styrmin sets its class and
+  annotations after the chart renders, as it does for every chart Ingress.
+- **Two hostnames.** A Styrmin-built Ingress has these hosts, both under the
+  resolved FQDN suffix:
+  - The readable host, `<service name>-<environment name>.<fqdn suffix>`.
+    The service name is the resolved name, so a service name override of the
+    deployment changes it. Every external service has this host.
+  - The application address, `<driver name>-<deployment id>.<fqdn suffix>`.
+    It is the same for every service of a deployment, so Styrmin puts it on
+    one Ingress only: the Ingress of the first service in `spec.services`,
+    and only when Styrmin builds an Ingress for that service: it is
+    `external` and has kind `http` or `https`. When the first service is
+    external with kind `tcp` or `udp`, no Styrmin-built Ingress has the
+    application address. When the first service is `internal`, no Styrmin-built Ingress has the application address, and an
+    Ingress that the chart renders for that service can keep it, as the
+    `infrahub` drivers do. Put the service that carries the application
+    address first.
+- **Template data.** The template reads the addresses of a service from
+  `{{ services['<service name>'].primary_fqdn }}` (the application
+  address) and `{{ services['<service name>'].human_readable_fqdn }}` (the
+  readable host). When a deployment sets a
+  [service ingress override](../concepts-and-architecture/service-ingress-overrides.md)
+  for the service, `human_readable_fqdn` has the override's suffix, and
+  `primary_fqdn` does not change. `services['<service name>'].ingress_class`
+  is the effective ingress class and `services['<service name>'].overridden`
+  is `true` when the service has an override.
 - **The other applications of the environment** can connect to each
   declared service, internal or external, on its port. A component that
   serves no declared service is reachable from its own deployment only, so
@@ -652,6 +697,36 @@ default to every parameter that you may retire later.
 
 ### Step 9: Load and test
 
+Before you load the driver, check it and view the Helm values it renders on
+your machine. `styrmin-driver` needs no Styrmin server, database or cluster:
+
+```shell
+uv run styrmin-driver check driver/examples/my-app
+uv run styrmin-driver render driver/examples/my-app > values.yml
+```
+
+`check` runs the checks of a load, then renders `values.j2.yml` with an
+example context as the server does, and reports the errors it finds, each
+with its file and, when it is known, its line. It reports the variables that
+the context does not define and that the render uses, apart from some uses,
+such as a name read on a parameter whose value is an empty string; see
+[Undefined variables](../reference/styrmin-driver.md#undefined-variables).
+On the server, such a variable gives no error with a line: it renders as an
+empty string or another value, or the render fails with a message that gives
+no line. Where the server's render fails, for example at
+`{{ parameters.x + 1 }}`, the render of `check` fails too, and the rest of
+the template is not checked in that run. Some errors hide others, so fix
+what `check` reports and run it again, until it reports no error. `check`
+does not check the variables of a branch of the template that the render
+does not take; see
+[What `check` checks](../reference/styrmin-driver.md#what-check-checks).
+`render` writes the Helm values that the deployment would receive. To render
+with other values, such as a parameter or an FQDN suffix, give a context file
+with `--context`. See [`styrmin-driver`](../reference/styrmin-driver.md) for
+every command and option.
+
+When the check passes, load the driver:
+
 ```shell
 uv run styrminctl drivers load-local-version /styrmin/drivers/my-app
 ```
@@ -704,7 +779,8 @@ Before you use the driver in production, check that:
 - [ ] Every stateful component has a `backup` block with the strategy
       that matches its storage.
 - [ ] Every externally reachable service is declared under
-      `spec.services` with `scope: external`.
+      `spec.services` with `scope: external`, and the chart renders no
+      Ingress for it.
 - [ ] The values template reads cluster, environment, and deployment
       settings from `{{ instance.config.X }}`, not from hardcoded values.
 - [ ] A deploy, a backup, a restore, and an upgrade on a test

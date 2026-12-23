@@ -11,6 +11,83 @@ This project uses [*towncrier*](https://towncrier.readthedocs.io/) and the chang
 
 <!-- towncrier release notes start -->
 
+## [Styrmin - v0.2.6](https://github.com/opsmill/styrmin/tree/v0.2.6) - 2026-12-10
+
+### Added
+
+- Added a security policy (`SECURITY.md`) that explains how to report a vulnerability in Styrmin privately, and how OpsMill triages, fixes and discloses it.
+
+### Housekeeping
+
+- Added an informational Trivy scan on every pull request and on every push to `develop`. It reports CRITICAL and HIGH vulnerabilities that have a fix in the dependency lockfiles, and CRITICAL and HIGH secrets in all files, in the job summary. It never blocks a merge.
+
+## [Styrmin - v0.2.5](https://github.com/opsmill/styrmin/tree/v0.2.5) - 2026-12-04
+
+### Fixed
+
+- Gave the Job that runJob creates an id label and a bounded lifetime (ttlSecondsAfterFinished), so Kubernetes garbage-collects it instead of leaking a Job and its pod in the deployment namespace on every call ([#634](https://github.com/opsmill/styrmin/issues/634))
+
+## [Styrmin - v0.2.4](https://github.com/opsmill/styrmin/tree/v0.2.4) - 2026-12-01
+
+### Fixed
+
+- Fixed the environment Parameters tab rendering nested object or array config values as the literal text "[object Object]" instead of their contents, and mislabeling their type badge as string ([#354](https://github.com/opsmill/styrmin/issues/354))
+- Rejected a Helm chart location with no scheme or chart name at driver-load time, instead of failing a deployment later ([#620](https://github.com/opsmill/styrmin/issues/620))
+- Fixed `styrminctl deployments create --config` crashing with AttributeError: 'dict' object has no attribute 'model_dump' ([#622](https://github.com/opsmill/styrmin/issues/622))
+
+## [Styrmin - v0.2.3](https://github.com/opsmill/styrmin/tree/v0.2.3) - 2026-11-18
+
+### Added
+
+- Added `styrmin-driver`, a command installed with the SDK and present in the Styrmin image, that checks, renders and compares an application driver on the author's machine with no server, database or cluster. `check` can report more errors in one run than a load, which stops at the first, each with its file and, when it is known, its line. It also reports the undefined template variables that its render finds, with their line. The server renders such a variable as an empty string or another value with no message, or fails with a message that gives no line. ([#23](https://github.com/opsmill/styrmin/issues/23))
+
+### Housekeeping
+
+- Moved the code that reads, checks and renders an application driver, and the context model, from the backend to the SDK package. Styrmin's behaviour does not change. ([#23](https://github.com/opsmill/styrmin/issues/23))
+
+## [Styrmin - v0.2.2](https://github.com/opsmill/styrmin/tree/v0.2.2) - 2026-11-17
+
+### Added
+
+- Added the public URL of each component to the Components column of the Overview tab on the environment page, so an operator can open a component's URL from the list of deployed applications. The URL is the readable host of each service, and opens in a new tab. ([#605](https://github.com/opsmill/styrmin/issues/605))
+
+### Fixed
+
+- Fixed the Copy buttons on the Pods tab of a deployment, on the Overview tab of a driver and in the deployment context dialog: they did not copy anything when Styrmin was served over plain HTTP from a host other than localhost. ([#603](https://github.com/opsmill/styrmin/issues/603))
+- Fixed driver actions of a driver loaded from Git that failed when no driver token was set, which is the default of the Helm chart: the agent refused to clone the repository, even a public one, so the deployment failed with "Process exited with status code: 1". Without a token, each action now clones the repository without credentials. On an instance that already loaded such a driver, load the driver again so that Styrmin registers its actions again. ([#610](https://github.com/opsmill/styrmin/issues/610))
+
+## [Styrmin - v0.1.60](https://github.com/opsmill/styrmin/tree/v0.1.60) - 2026-11-13
+
+### Added
+
+- Added opt-in TLS hosts to service ingress overrides through the API, manifests and UI, with hostnames kept in sync when a service address changes.
+
+## [Styrmin - v0.1.59](https://github.com/opsmill/styrmin/tree/v0.1.59) - 2026-11-13
+
+### Added
+
+- Added service ingress overrides. A deployment can set the ingress class, the FQDN suffix, or both, for one service that its driver declares `scope: external`. The override goes in a manifest (`spec.config.services`), in the `services` field of the GraphQL config input (`ServiceConfigInput`), or in the Settings tab and the deploy form. The other services of the deployment keep the resolved class and suffix. An overridden Ingress carries only the ingress class: the `ip_whitelist` of the deployment and the external DNS record do not apply to it, and the application address is not on it. Styrmin refuses an override on a service that Styrmin builds no Ingress for (an internal service, or an external service of kind `tcp` or `udp`) or that the driver version does not declare (`SERVICE_INGRESS_NOT_BUILT`, `UNKNOWN_SERVICE_INGRESS_OVERRIDE`). Styrmin also refuses a driver version change that would remove the service, make it internal, or make its kind `tcp` or `udp` while an override is stored (`SERVICE_INGRESS_OVERRIDE_WOULD_BE_DROPPED`). Each error names the service. A manifest that sets `spec.config` keys and no `services` clears the stored overrides, and `styrminctl deployments apply` prints a `warning:` line that names the services. See [Service ingress overrides](https://styrmin.pages.dev/docs/concepts-and-architecture/service-ingress-overrides). ([#598](https://github.com/opsmill/styrmin/issues/598))
+
+### Changed
+
+- Changed the meaning of `scope: external` for a service of a driver (breaking change). Styrmin now builds one Ingress for each external service of kind `http` or `https`. A driver that declares a service `external` and also renders its own Ingress for it gives that service two Ingresses on the same host. The effect starts when a deployment runs this Styrmin release, at its next reconcile, not only when its driver version changes. Of the drivers that OpsMill ships in `driver/examples`, only `generic-app` driver version 1 renders its own Ingress for an external service, so only deployments of that version get a second Ingress. An apply error on an Ingress now fails the deploy flow, so an ingress controller that rejects a duplicate host and path could fail the deploy flow of such a deployment. This is plausible and has not been verified. The `generic-app` driver version 2, the `infrahub` driver version 6 and the `infrahub-enterprise` driver version 5 declare an external service and render no Ingress for it, and the `task-manager` service of both Infrahub drivers is now external. When a running Infrahub deployment moves to the new driver version, the Prefect UI Ingress moves from the Helm chart to an Ingress that Styrmin builds. On a local vCluster with the operator pass every 60 seconds, the Prefect UI host answered HTTP 404 for about 7 seconds and about 12 seconds (2 samples, `infrahub-enterprise` from driver version 4 to 5). With the pass every 5 seconds, no request failed (2 samples). The length depends on when the next operator pass falls, and it was not measured on other systems or for `infrahub` version 6. A driver author removes the Ingress from the chart values of the driver, or declares the service `internal`. How many drivers outside this repository are affected is not known. See [Migrate a driver whose external service renders its own Ingress](https://styrmin.pages.dev/docs/drivers/migrating-external-service-ingress). ([#598](https://github.com/opsmill/styrmin/issues/598))
+
+### Fixed
+
+- Fixed two passes of the operator writing different `styrmin.io/release-reference` labels on the same Ingress, Service, Secret and NetworkPolicy objects of a deployment. The HelmRelease timer used an empty release reference, because the HelmRelease that Styrmin creates has no such label, and the StyrminDeployment timer used the real one. Each timer replaced the objects that the other had written, so the label changed between the two values every few seconds. The HelmRelease timer now uses the release reference of the deployment when the HelmRelease has no label, and the builder of these objects does the same, so each object keeps one label value. The change of the label was measured on all four kinds in the end-to-end runs of the service ingress override change. Whether released versions show it for a Service, a Secret or a NetworkPolicy was not checked. In the same runs, the operator still rewrote Services about every 5 seconds, and the cause is not known.
+
+## [Styrmin - v0.1.58](https://github.com/opsmill/styrmin/tree/v0.1.58) - 2026-11-10
+
+### Fixed
+
+- Fixed the profile page showing again after Logout and Back when a current-user response arrived after Logout
+
+## [Styrmin - v0.1.57](https://github.com/opsmill/styrmin/tree/v0.1.57) - 2026-11-06
+
+### Fixed
+
+- Fixed `styrminctl deployments apply` and the SDK `deployments.apply()` ignoring `spec.config.service_name_overrides` when they create a deployment, so a manifest can now create a second `generic-app` in an environment. A malformed `service_name_overrides` now raises a `ManifestValidationError` instead of being ignored. ([#596](https://github.com/opsmill/styrmin/issues/596))
+
 ## [Styrmin - v0.1.56](https://github.com/opsmill/styrmin/tree/v0.1.56) - 2026-10-31
 
 ### Fixed
