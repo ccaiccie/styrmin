@@ -11,6 +11,31 @@ This project uses [*towncrier*](https://towncrier.readthedocs.io/) and the chang
 
 <!-- towncrier release notes start -->
 
+## [Styrmin - v0.2.7](https://github.com/opsmill/styrmin/tree/v0.2.7) - 2026-12-25
+
+### Added
+
+- Added a description to backups, and the option to rename a backup and change its description after it is created, in the UI, `styrminctl backups update`, the SDK and the `updateBackup` GraphQL mutation. ([#39](https://github.com/opsmill/styrmin/issues/39))
+- Added `error_extensions` to the outcomes of `deployments.apply()` and `apply_files()` in the Python SDK: when the server refuses a manifest, the failed outcome gives all the extensions of the error, such as the `path` of a refused affinity term, so a program that applies manifests no longer has to parse `failure_reason`. The new [Python SDK errors](https://styrmin.pages.dev/docs/reference/python-sdk-errors) page lists which exception the SDK raises for each error code and how to read these details. ([#522](https://github.com/opsmill/styrmin/issues/522))
+- Added `client.deployments.get_crd_status()` to the Python SDK. It returns the deployment state and, as `crd_status`, the status of the deployment's `StyrminDeployment` as the agent last reported it: the operator's phase and message, the conditions, the managed resource counts and the time the server received the report. `styrmin_sdk.models` exports the returned types as `DeploymentCrdStatus`, `CrdStatus`, `CrdCondition` and `ManagedResourceCounts`. ([#548](https://github.com/opsmill/styrmin/issues/548))
+- Added the database migration at server start: the server applies the pending database migrations before it serves requests, so `helm upgrade` alone upgrades the database. On a database that a server of v0.1.48 to v0.2.6 built, the server first records revision `859c9d31dc11`; it refuses a database created before v0.1.48 without a recorded revision, and changes nothing. On PostgreSQL, server processes that start together apply each migration once. A failed migration leaves the database unchanged and the server exits. The setting `STYRMIN_DB_MIGRATE_ON_START` (Helm value `styrmin.database.migrateOnStart`, `true` by default) turns the migration off; the server then applies nothing and, when the database is behind, exits and asks you to run `styrmin db migrate`. The chart adds a startup probe that gives the server 600 seconds to start, so give `helm upgrade --wait` a longer `--timeout`. See [Upgrade Styrmin](https://docs.styrmin.app/docs/installation/upgrade). ([#641](https://github.com/opsmill/styrmin/issues/641))
+- Added the label `styrmin.io/restore-id` to the Velero `Restore` object of each new restore. The label holds the id of the Styrmin restore, so the object can be selected by that id.
+
+### Changed
+
+- Velero `Backup` objects for new backups are now always named `styrmin-<backup id>`, even when the backup has a custom name, so a rename changes no object in the cluster. Scripts that look up a Velero backup by its Styrmin backup name must use the backup id instead. Backups created earlier with a custom name keep their Velero object. Backup names are now unique among all backups of one deployment, including the backups of its earlier instances, instead of across all backups. Two deployments can each have a backup with the same name. ([#39](https://github.com/opsmill/styrmin/issues/39))
+- Changed `styrmin db stamp` to require the revision to record (`styrmin db stamp REVISION`) (breaking change). It no longer records the latest revision by default, which could mark a migration as applied without running it. Run without a revision, it prints a usage error and exits with code 1. An upgrade no longer needs this command; use it only for a database whose schema you brought to a revision by hand. ([#641](https://github.com/opsmill/styrmin/issues/641))
+
+### Fixed
+
+- Fixed the Deploy Application form and the deploy and update-version mutations answering "An internal error occurred" when the application version is not a valid PEP 440 version (for example `tata` or `latest`): the form now shows an error on the Application Version field with the driver version's supported range, and the API returns a validation error that names the rejected value. ([#329](https://github.com/opsmill/styrmin/issues/329))
+- Fixed deleting an environment or a backup storage location leaving the location's Velero `BackupStorageLocation` and its credentials Secret, which holds the S3 access key and secret key, in the `styrmin` namespace. Styrmin now removes both when the last environment of the cluster that uses the location is deleted, and when the location is deleted. Deleting a location is refused with an `OPERATION_FAILED` error when Styrmin cannot submit the removal to Prefect, and the location is kept so that you can try again. Earlier releases left these objects behind: list them with `kubectl get backupstoragelocations.velero.io,secrets -n styrmin -l styrmin.io/bsl-id --label-columns=styrmin.io/bsl-id` and delete those whose `styrmin.io/bsl-id` is not in the output of `styrminctl backup-locations list`. ([#475](https://github.com/opsmill/styrmin/issues/475))
+- Fixed the Python SDK raising `AttributeError` for a GraphQL error with `extensions: null`: it now raises the matching SDK exception with the server's message. ([#522](https://github.com/opsmill/styrmin/issues/522))
+- `Deployment.crdStatus.conditions` in the GraphQL API now returns the `lastTransitionTime` of each condition. The server stored the time that the agent reported, but always returned `null`. ([#548](https://github.com/opsmill/styrmin/issues/548))
+- A driver loaded from a Git repository that declares actions but has no actions.py file now fails to load, instead of silently registering the driver with no actions. ([#587](https://github.com/opsmill/styrmin/issues/587))
+- Fixed a refused namespace create (e.g. an RBAC or admission-webhook denial) being silently swallowed instead of failing the deployment ([#635](https://github.com/opsmill/styrmin/issues/635))
+- Fixed the Drivers page showing the "Load driver" action to READ_WRITE users even though loading a driver requires the ADMIN role ([#647](https://github.com/opsmill/styrmin/issues/647))
+
 ## [Styrmin - v0.2.6](https://github.com/opsmill/styrmin/tree/v0.2.6) - 2026-12-10
 
 ### Added
