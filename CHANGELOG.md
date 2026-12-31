@@ -11,6 +11,13 @@ This project uses [*towncrier*](https://towncrier.readthedocs.io/) and the chang
 
 <!-- towncrier release notes start -->
 
+## [Styrmin - v0.2.8](https://github.com/opsmill/styrmin/tree/v0.2.8) - 2026-12-31
+
+### Fixed
+
+- Fixed deleting a deployment whose creation failed in the cluster: the deletion was reported as successful but nothing happened, so the deployment stayed `failed` with its namespace in place and its name and service names reserved. The deployment is now torn down and deleted, and its names can be used again. A deployment that was already stuck this way is deleted after the operator is upgraded. ([#371](https://github.com/opsmill/styrmin/issues/371))
+- After a failed Velero restore, Styrmin now tries to restore the namespace labels used by network policies. The deployment stays failed. ([#616](https://github.com/opsmill/styrmin/issues/616))
+
 ## [Styrmin - v0.2.7](https://github.com/opsmill/styrmin/tree/v0.2.7) - 2026-12-25
 
 ### Added
